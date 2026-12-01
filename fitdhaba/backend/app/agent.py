@@ -406,7 +406,7 @@ def suggest_plan(uid: int, request: str, days: int = 3) -> dict:
 
     class PlanRequest(BaseModel):
         days: int = Field(default=default_days, description="number of days, 1-7")
-        meals_per_day: int = Field(default=4, description="3, 4 or 5")
+        meals_per_day: int = Field(default=0, description="3, 4 or 5 only if the request states it, else 0")
         cuisine: list[str] = Field(default_factory=list,
                                    description="regions among South Indian, North Indian, West Indian, East Indian")
         likes: list[str] = Field(default_factory=list, description="dishes or ingredients to include")
