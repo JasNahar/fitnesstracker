@@ -1,0 +1,4 @@
+backend/.env
+backend/fitdhaba.db
+**/__pycache__/
+.pytest_cache/

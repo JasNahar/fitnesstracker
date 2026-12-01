@@ -1,0 +1,8 @@
+fastapi==0.165.0
+uvicorn==0.54.0
+python-dotenv==1.2.4
+tzdata
+langchain-core==1.8.5
+langgraph==1.2.24
+langchain-google-genai==4.5.3
+chromadb==1.5.9
