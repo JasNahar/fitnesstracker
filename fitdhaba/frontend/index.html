@@ -49,6 +49,17 @@
   .chatbar button{width:auto;margin:0;padding:9px 16px}
   .badge{font-size:11px;padding:2px 8px;border-radius:999px;border:1px solid #2b3a30;color:var(--muted);margin-left:auto}
   .badge.on{color:var(--accent);border-color:var(--accent)}
+  .plan-day{margin-bottom:14px}
+  .plan-day h3{margin:0 0 8px;font-size:14px;display:flex;justify-content:space-between;color:var(--text)}
+  .meal{background:#0f1a13;border:1px solid #24312a;border-radius:10px;padding:10px 12px;margin-bottom:8px}
+  .meal-head{display:flex;justify-content:space-between;align-items:center;font-size:13px;font-weight:600;text-transform:capitalize;margin-bottom:4px}
+  .meal-item{display:flex;justify-content:space-between;gap:8px;font-size:13px;padding:3px 0;color:var(--text)}
+  .meal-item span:last-child{color:var(--muted);white-space:nowrap}
+  .notes{background:#132217;border-left:3px solid var(--accent2);padding:8px 12px;border-radius:6px;font-size:13px;margin-bottom:12px}
+  .notes ul{margin:4px 0;padding-left:18px}
+  .seg{display:flex;gap:6px;flex-wrap:wrap}
+  .seg label{display:flex;align-items:center;gap:6px;margin:0;padding:7px 10px;border:1px solid #2b3a30;border-radius:8px;color:var(--text);font-size:13px;cursor:pointer}
+  .seg input{width:auto}
   .pill{display:inline-block;background:#0f1a13;border:1px solid #2b3a30;border-radius:999px;padding:2px 8px;font-size:11px;color:var(--muted);margin-left:6px}
 </style>
 </head>
@@ -56,6 +67,7 @@
 <header><h1>🥗 Fit<span>Dhaba</span></h1><span class="muted">Indian-first fitness tracker</span><span class="badge" id="ai-badge">AI: checking…</span></header>
 <nav>
   <button data-tab="setup" class="active">Setup</button>
+  <button data-tab="plan">🍽️ Meal Plan</button>
   <button data-tab="log">Log Food</button>
   <button data-tab="dashboard">Dashboard</button>
   <button data-tab="history">History</button>
@@ -108,6 +120,29 @@
   </div>
 </section>
 
+<section id="tab-plan" style="display:none">
+  <div class="card">
+    <h2>Personalised meal plan</h2>
+    <p class="muted" id="plan-profile">Uses your profile from Setup: calorie and macro targets, goal and health condition.</p>
+    <label>Diet</label>
+    <div class="seg">
+      <label><input type="radio" name="diet" value="vegetarian" checked> Vegetarian</label>
+      <label><input type="radio" name="diet" value="eggetarian"> Eggetarian</label>
+      <label><input type="radio" name="diet" value="non_vegetarian"> Non-vegetarian</label>
+    </div>
+    <div class="row">
+      <div><label>Plan length</label><select id="plan-days"><option value="1">1 day</option><option value="3">3 days</option><option value="7" selected>7 days</option></select></div>
+      <div><label>Meals per day</label><select id="plan-meals"><option value="3">3 meals</option><option value="4" selected>3 meals + snack</option><option value="5">3 meals + 2 snacks</option></select></div>
+    </div>
+    <label>Foods you like (optional, comma separated)</label>
+    <input id="plan-likes" placeholder="e.g. paneer, dosa, rajma">
+    <label>Foods to avoid or allergies (optional, comma separated)</label>
+    <input id="plan-avoid" placeholder="e.g. mushroom, brinjal, peanut">
+    <button class="primary" id="plan-btn" onclick="makePlan()">Generate my meal plan</button>
+  </div>
+  <div id="plan-out"></div>
+</section>
+
 <section id="tab-log" style="display:none">
   <div class="card">
     <h2>Quick log (type a sentence)</h2>
@@ -137,6 +172,7 @@
   <div class="card">
     <h2>AI Coach <span class="muted">· LangGraph agent + RAG over 1,800+ Indian foods and nutrition guidance</span></h2>
     <div class="chips">
+      <button onclick="ask(this.textContent)">Make me a 1-day vegetarian meal plan</button>
       <button onclick="ask(this.textContent)">I had 2 rotis and dal for lunch, log it</button>
       <button onclick="ask(this.textContent)">What should I eat for dinner with my remaining calories?</button>
       <button onclick="ask(this.textContent)">Suggest a high protein vegetarian breakfast</button>
@@ -185,7 +221,8 @@ async function saveProfile(){
   const t = res.targets;
   document.getElementById('setup-result').innerHTML = `
     <div class="tip">Daily target: <b>${t.target_cal} kcal</b> · Protein ${t.target_protein}g · Carbs ${t.target_carb}g · Fat ${t.target_fat}g<br>
-    Sodium cap ${t.target_sodium}mg · Calcium ${t.target_calcium}mg · Iron ${t.target_iron}mg</div>`;
+    Sodium cap ${t.target_sodium}mg · Calcium ${t.target_calcium}mg · Iron ${t.target_iron}mg</div>
+    <button class="primary" onclick="showTab('plan')">Create my meal plan →</button>`;
 }
 
 async function parseQuickLog(){
@@ -301,6 +338,76 @@ async function loadHistory(){
   document.getElementById('history-body').innerHTML = days.map(d=>`
     <div class="foodrow"><div>${d.date}<small>P${d.protein}g C${d.carbs}g F${d.fat}g</small></div><div><b>${Math.round(d.calories)}</b> kcal</div></div>`).join('');
 }
+
+// ---------- Meal plan ----------
+let lastPlan = null;
+const store = { get(k, d){ try { return localStorage.getItem(k) ?? d; } catch(e){ return d; } },
+                set(k, v){ try { localStorage.setItem(k, v); } catch(e){} } };
+
+function planPrefs(){
+  return {
+    user_id: UID,
+    diet: (document.querySelector('input[name=diet]:checked')||{}).value || 'vegetarian',
+    days: +document.getElementById('plan-days').value,
+    meals_per_day: +document.getElementById('plan-meals').value,
+    likes: document.getElementById('plan-likes').value,
+    avoid: document.getElementById('plan-avoid').value,
+  };
+}
+
+async function makePlan(regenerate){
+  const out = document.getElementById('plan-out'), btn = document.getElementById('plan-btn');
+  const prefs = planPrefs();
+  store.set('fitdhaba_plan_prefs', JSON.stringify(prefs));
+  if (regenerate && lastPlan) prefs.seed = lastPlan.seed + 1;
+  btn.disabled = true; btn.textContent = 'Building your plan…';
+  out.innerHTML = '<div class="card"><p class="muted">Picking Indian dishes that fit your targets and condition, then asking the AI coach for notes…</p></div>';
+  try {
+    const plan = await api('/api/plan', {method:'POST', body: JSON.stringify(prefs)});
+    if (plan.detail){ out.innerHTML = `<div class="card"><p>${esc(plan.detail)}</p><button class="primary" onclick="showTab('setup')">Go to Setup</button></div>`; return; }
+    lastPlan = plan; renderPlan(plan);
+  } catch(e){ out.innerHTML = '<div class="card"><p class="muted">Could not build a plan. Please try again.</p></div>'; }
+  finally { btn.disabled = false; btn.textContent = 'Generate my meal plan'; }
+}
+
+function renderPlan(plan){
+  const t = plan.targets, p = plan.profile;
+  const goal = p.goal.replace(/_/g,' '), cond = p.condition === 'none' ? 'no condition' : p.condition.replace(/_/g,' ');
+  let html = `<div class="card"><h2>Your ${plan.days.length}-day plan</h2>
+    <p class="muted">${esc(goal)} · ${esc(cond)} · ${esc(plan.preferences.diet.replace(/_/g,' '))} · target ${t.target_cal} kcal, protein ${t.target_protein} g, sodium under ${t.target_sodium} mg</p>`;
+  if (plan.notes) html += `<div class="notes"><b>Coach notes</b> <span class="muted">(${esc(plan.notes_by)})</span>${md(plan.notes)}</div>`;
+  html += `<div style="display:flex;gap:8px;margin-bottom:12px"><button class="small" onclick="makePlan(true)">🔄 Regenerate</button>
+           <button class="small" onclick="showTab('coach'); ask('Explain my meal plan and suggest swaps for my goal')">💬 Ask the coach about it</button></div>`;
+  plan.days.forEach((day, di) => {
+    html += `<div class="plan-day"><h3><span>Day ${day.day}</span><span class="muted">${Math.round(day.totals.calories)} kcal · P${Math.round(day.totals.protein)}g · C${Math.round(day.totals.carbs)}g · F${Math.round(day.totals.fat)}g</span></h3>`;
+    day.meals.forEach((m, mi) => {
+      html += `<div class="meal"><div class="meal-head"><span>${esc(m.meal)} <span class="muted" style="font-weight:400">~${Math.round(m.totals.calories)} kcal</span></span>
+        <button class="small" onclick="logPlanMeal(${di},${mi},this)">Log this meal</button></div>` +
+        m.items.map(it => `<div class="meal-item"><span>${it.qty} × ${esc(it.name)}</span><span>${it.calories} kcal · P${it.protein}g</span></div>`).join('') + '</div>';
+    });
+    html += bar('Calories', Math.round(day.totals.calories), t.target_cal, '') + bar('Protein', Math.round(day.totals.protein), t.target_protein, 'g') +
+            bar('Sodium', Math.round(day.totals.sodium), t.target_sodium, 'mg') + '</div>';
+  });
+  html += '<p class="muted">Servings follow the food database: home-cooked dishes per serving, so 1.5 means one and a half servings.</p></div>';
+  document.getElementById('plan-out').innerHTML = html;
+}
+
+async function logPlanMeal(di, mi, btn){
+  const m = lastPlan.days[di].meals[mi];
+  const meal = m.meal === 'snack' ? 'snack' : m.meal;
+  btn.disabled = true;
+  for (const it of m.items) await api('/api/log', {method:'POST', body: JSON.stringify({user_id: UID, food_id: it.food_id, qty: it.qty, meal})});
+  btn.textContent = 'Logged ✓';
+}
+
+(function restorePlanPrefs(){
+  try {
+    const p = JSON.parse(store.get('fitdhaba_plan_prefs', 'null')); if (!p) return;
+    const r = document.querySelector(`input[name=diet][value="${p.diet}"]`); if (r) r.checked = true;
+    document.getElementById('plan-days').value = p.days; document.getElementById('plan-meals').value = p.meals_per_day;
+    document.getElementById('plan-likes').value = p.likes || ''; document.getElementById('plan-avoid').value = p.avoid || '';
+  } catch(e){}
+})();
 
 // ---------- AI Coach ----------
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));

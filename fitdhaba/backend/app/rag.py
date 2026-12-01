@@ -111,7 +111,7 @@ class Embedder:
 
 
 NON_VEG = re.compile(r"\b(chicken|mutton|lamb|meat|keema|kheema|fish|prawns?|shrimps?|crab|egg|eggs|omelette|omelet|"
-                     r"liver|pork|bacon|ham|beef|tuna|salmon|sardines?|mackerel|murgh|gosht|machli|anda)\b", re.I)
+                     r"liver|pork|bacon|ham|beef|tuna|salmon|sardines?|mackerel|murgh|gosht|machli|anda|boti|kebab|chops|jhinga|meatballs?)\b", re.I)
 SNACK_CATEGORIES = {"snacks", "biscuit", "chocolate", "sweets", "cake", "waffle", "icereames", "sunfeast"}
 DRINK_WORDS = re.compile(r"\b(tea|chai|coffee|juice|lassi|milkshake|shake|soda|drink|smoothie|buttermilk|chaas|"
                          r"sherbet|sharbat|panna|soup)\b", re.I)

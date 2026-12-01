@@ -82,3 +82,41 @@ def test_status_and_frontend():
     s = client.get("/api/status").json()
     assert s["framework"] == "LangGraph" and s["agentic"] is False
     assert "AI Coach" in client.get("/").text
+
+
+def test_meal_plan_respects_profile_and_preferences():
+    from app.nutrition import compute_targets
+    from app.planner import generate_plan
+    from app.rag import NON_VEG
+    from app.planner import WHEAT
+
+    p = dict(age=35, gender="male", weight=80, height=175, activity="light", goal="weight_loss", condition="celiac")
+    p.update(compute_targets(**p))
+    plan = generate_plan(p, days=3, meals_per_day=4, diet="vegetarian", avoid="mushroom", likes="dosa", seed=1)
+    names = [i["name"] for d in plan["days"] for m in d["meals"] for i in m["items"]]
+    assert len(plan["days"]) == 3 and [m["meal"] for m in plan["days"][0]["meals"]] == ["breakfast", "lunch", "snack", "dinner"]
+    assert not any(WHEAT.search(n) for n in names), names
+    assert not any(NON_VEG.search(n) for n in names)
+    assert not any("mushroom" in n.lower() for n in names)
+    for day in plan["days"]:
+        assert abs(day["totals"]["calories"] - p["target_cal"]) < p["target_cal"] * 0.3
+
+
+def test_meal_plan_low_sodium_for_hypertension():
+    from app.nutrition import compute_targets
+    from app.planner import generate_plan
+
+    p = dict(age=50, gender="female", weight=70, height=158, activity="sedentary", goal="general_health",
+             condition="hypertension")
+    p.update(compute_targets(**p))
+    plan = generate_plan(p, days=7, meals_per_day=4, diet="non_vegetarian", seed=2)
+    assert all(d["totals"]["sodium"] <= 1500 for d in plan["days"])
+
+
+def test_plan_api():
+    client.post("/api/profile", json=PROFILE)
+    r = client.post("/api/plan", json={"user_id": "t1", "days": 1, "diet": "eggetarian"})
+    assert r.status_code == 200 and r.json()["notes"]
+    assert client.post("/api/plan", json={"user_id": "nobody"}).status_code == 404
+    tools = {t.name: t for t in build_tools("t1")}
+    assert "Breakfast" in tools["create_meal_plan"].invoke({"days": 1})

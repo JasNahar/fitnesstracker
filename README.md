@@ -48,6 +48,13 @@ FastAPI ── profile / foods / logs routers ── SQLite (profiles, food logs
   The knowledge base (`fitdhaba/backend/app/knowledge/*.md`) is embedded with `gemini-embedding-001`;
   without a key both collections use a local hashed embedding.
 * The UI shows every tool call and retrieved source under "How I answered".
+* **Meal planner** (`app/planner.py`, `POST /api/plan`, the "Meal Plan" tab and the agent's `create_meal_plan`
+  tool): builds 1-7 day Indian plans from the profile's calorie and macro targets, goal and health condition
+  plus diet (vegetarian / eggetarian / non-vegetarian), meals per day, liked and avoided foods. Each meal is
+  a real combination (roti + dal + sabzi + raita, poha + chaas, ...) scaled to its calorie budget; the
+  condition filters foods (sodium budget, sugar, gluten, beans) and protein-dense foods are added when the
+  day falls short of the protein target. Gemini writes coach notes grounded in the knowledge base. Each meal
+  can be logged in one click.
 
 Key files: `app/agent.py` (graph + tools), `app/rag.py` (ChromaDB collections), `app/llm.py` (Gemini with
 fallbacks), `app/routers/coach.py` (API), `app/nlp.py` (Gemini quick-log parser).

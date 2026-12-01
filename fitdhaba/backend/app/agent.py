@@ -33,6 +33,7 @@ from .clock import today
 from .database import get_db
 from .foods_data import FOODS_BY_ID
 from .llm import LLMS, invoke_with_fallback, text_of
+from .planner import generate_plan, plan_text
 from .rag import get_rag, name_matches
 from .routers.logs import history as history_view
 from .routers.logs import log_food as log_food_view
@@ -56,6 +57,10 @@ Rules:
 - Ground answers in tool results and the retrieved guidance below. Quote real numbers (kcal, grams, mg)
   from the database rather than guessing. Never invent foods or food ids.
 - Before recommending foods, check what the user has already eaten today and what is remaining.
+- When the user asks for a meal plan or diet plan (for a day or a week), ALWAYS call create_meal_plan with
+  their preferences (diet type, days, meals per day, foods to avoid or include) instead of inventing one.
+  Present it day by day, meal by meal, with servings and kcal, then the daily totals against the targets and
+  2-3 tips for their goal and condition. Default to vegetarian unless they said otherwise or ate meat.
 - When the user says they ate something ("I had 2 rotis and dal for lunch"), find each food with
   search_foods, pick the best match, and call log_food. Say exactly what you logged.
 - Respect the user's health condition (for example sodium for hypertension, sugar and carbs for diabetes,
@@ -234,8 +239,21 @@ def build_tools(user_id: str) -> list:
             n = con.execute("DELETE FROM logs WHERE id=? AND user_id=?", (int(entry_id), user_id)).rowcount
         return "Removed." if n else "No such entry."
 
+    @tool
+    def create_meal_plan(days: int = 1, meals_per_day: int = 4, diet: str = "vegetarian", avoid: str = "",
+                         likes: str = "") -> str:
+        """Generate a personalised Indian meal plan from the user's profile (calorie and macro targets, goal,
+        health condition) and preferences. days: 1-7. meals_per_day: 3, 4 or 5. diet: vegetarian,
+        eggetarian or non_vegetarian. avoid / likes: comma-separated foods or ingredients."""
+        profile = _profile(user_id)
+        if not profile:
+            return "Error: no profile yet. Ask the user to fill in the Setup tab first."
+        plan = generate_plan(profile, days, meals_per_day, diet.lower().replace("-", "_").replace(" ", "_"),
+                             avoid, likes)
+        return plan_text(plan)
+
     return [get_my_profile, get_today_summary, get_history, search_foods, search_nutrition_guidelines, log_food,
-            remove_logged_entry]
+            remove_logged_entry, create_meal_plan]
 
 
 # --- Graph ----------------------------------------------------------------------------------------

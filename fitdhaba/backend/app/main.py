@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse  # noqa: E402
 
 from .database import init_db  # noqa: E402
 from .rag import get_rag  # noqa: E402
-from .routers import coach, foods, logs, profile  # noqa: E402
+from .routers import coach, foods, logs, plan, profile  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
 
@@ -38,6 +38,7 @@ app.include_router(profile.router)
 app.include_router(foods.router)
 app.include_router(logs.router)
 app.include_router(coach.router)
+app.include_router(plan.router)
 
 
 @app.get("/api/health")
