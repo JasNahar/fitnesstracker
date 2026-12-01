@@ -1,23 +1,26 @@
-"""FitDhaba AI coach: a LangGraph agent with RAG over the Indian food dataset and curated guidance.
+"""FitDhaba AI coach: a multi-agent LangGraph system with RAG over the Indian food dataset and literature.
 
 Graph (one run per user message)::
 
-    START -> retrieve -> agent <-> tools
-                           |
-                           v
-                          END
+    START -> retrieve -> supervisor --> nutritionist  --+
+                             ^      --> meal_planner  --+
+                             |      --> food_logger   --+--> (back to supervisor)
+                             |      --> fitness_coach --+
+                             +--- FINISH --> finalize -> END
 
-* ``retrieve``: loads the user's profile and searches the ``knowledge`` collection (ChromaDB) with the
-  question plus their goal and conditions, so every answer is grounded in the curated literature.
-* ``agent``: Gemini with tools bound decides what to call next; the loop ends when it answers.
-* ``tools``: act on the signed-in user's real data (food log, weight, workouts, plans).
+* ``retrieve``: loads the profile and searches the ``knowledge`` collection (ChromaDB) with the question plus
+  the user's goal and conditions, so every specialist is grounded in the curated literature.
+* ``supervisor``: Gemini with structured output (keyword rules as a fallback) routes to the specialist for the
+  part of the request still open; a message can pass through up to three specialists.
+* specialists: each is its own LangGraph subgraph (agent <-> ToolNode) with only the tools it needs.
+* ``finalize``: merges the answers when more than one specialist acted.
 
 Without GOOGLE_API_KEY a deterministic fallback answers from the same retrieval and tracking data.
 """
 import json
 import logging
 import time
-from typing import Annotated, Optional, TypedDict
+from typing import Annotated, Literal, Optional, TypedDict
 
 from fastapi import HTTPException
 from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, SystemMessage, ToolMessage
@@ -25,6 +28,7 @@ from langchain_core.tools import tool
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode
+from pydantic import BaseModel, Field
 
 from . import store
 from .clock import today
@@ -39,7 +43,7 @@ MAX_STEPS = 30
 MAX_TOOL_ROUNDS = 8
 MEMORY_TURNS = 8
 
-SYSTEM_PROMPT = """You are FitDhaba Coach, an AI nutrition and fitness coach for Indian diets.
+SYSTEM_PROMPT = """You are part of FitDhaba Coach, a team of AI nutrition and fitness specialists for Indian diets.
 
 Tools let you read the user's profile, today's food log, history and fitness progress; search an Indian food
 database (1,800+ home-cooked dishes and packaged products, nutrients per 100 g, with household portions);
@@ -64,15 +68,6 @@ User profile: {profile}
 Retrieved guidance (RAG):
 {context}
 """
-
-
-class CoachState(TypedDict):
-    messages: Annotated[list[BaseMessage], add_messages]
-    user_id: int
-    profile: str
-    context: str
-    sources: list[dict]
-    model: str
 
 
 # --- Hybrid food retrieval ------------------------------------------------------------------------
@@ -268,7 +263,100 @@ def store_history_prefs(uid: int, targets: dict) -> dict:
     return history_preferences(store.logs_between(uid, start, today().isoformat()), targets)
 
 
-# --- Graph ----------------------------------------------------------------------------------------
+# --- Multi-agent graph ----------------------------------------------------------------------------
+
+AGENTS = {
+    "nutritionist": {
+        "label": "Nutritionist",
+        "about": "nutrition questions: what to eat, is a food healthy, nutrients in foods, protein/sugar/salt left "
+                 "today, advice for diabetes, PCOS, BP, thyroid and other conditions",
+        "tools": ["get_my_profile", "get_today_summary", "get_history", "search_foods",
+                  "search_nutrition_guidelines"],
+        "prompt": "You are the Nutritionist. Answer food and nutrition questions using today's log, the food "
+                  "database and the retrieved guidelines. Recommend specific Indian foods with portions and numbers.",
+    },
+    "meal_planner": {
+        "label": "Meal planner",
+        "about": "creating, changing or saving meal plans or diet charts for one or more days",
+        "tools": ["get_my_profile", "get_history", "search_foods", "create_meal_plan", "save_last_plan"],
+        "prompt": "You are the Meal Planner. Build plans with create_meal_plan using the user's stated "
+                  "preferences (set use_history=true when they mention their usual food or history). Present the "
+                  "plan day by day with totals vs targets, and offer to save it. Save only when asked.",
+    },
+    "food_logger": {
+        "label": "Food logger",
+        "about": "recording food or drinks the user ate or drank, water, or removing a logged entry",
+        "tools": ["search_foods", "log_food", "remove_logged_food", "log_water", "get_today_summary"],
+        "prompt": "You are the Food Logger. For each food the user ate, search it, pick the best match and log it "
+                  "with sensible grams (use the typical portion). Then state exactly what you logged and today's "
+                  "remaining calories and protein.",
+    },
+    "fitness_coach": {
+        "label": "Fitness coach",
+        "about": "exercise, workouts, weight logging, weight-loss progress, milestones, streaks and activity advice",
+        "tools": ["get_my_profile", "get_fitness_progress", "log_weight", "log_workout",
+                  "search_nutrition_guidelines"],
+        "prompt": "You are the Fitness Coach. Log workouts and weight when the user reports them, explain "
+                  "progress towards their goal milestones, and give safe, practical activity advice (WHO: 150 "
+                  "active minutes a week).",
+    },
+}
+MAX_HANDOFFS = 3
+
+SUPERVISOR_PROMPT = """You are the supervisor of FitDhaba, a team of AI specialists for Indian diet and fitness.
+Decide which specialists should handle the user's latest message, in order.
+
+Specialists:
+{roster}
+
+Rules: use as few specialists as possible (usually one). Use several only when the message clearly has several
+parts, in the order they should act (e.g. "I had 2 idli, what should I eat for dinner?" -> food_logger, then
+nutritionist). Each specialist at most once."""
+
+AgentName = Literal["nutritionist", "meal_planner", "food_logger", "fitness_coach"]
+
+
+class Step(BaseModel):
+    agent: AgentName
+    reason: str = Field(default="", description="a few words on why this specialist")
+
+
+class Route(BaseModel):
+    steps: list[Step] = Field(description="1-3 specialists in the order they should act")
+
+
+KEYWORDS = [
+    ("food_logger", r"\b(i (had|ate|drank|have had)|log|add|record|remove|delete)\b.*|\bglass(es)? of water\b"),
+    ("meal_planner", r"\b(meal plan|diet plan|diet chart|plan (for|my)|weekly plan|menu)\b"),
+    ("fitness_coach", r"\b(walk|walked|ran|run|jog|gym|workout|exercise|yoga|cycling|swim|weigh|weight|kg|steps|"
+                      r"progress|milestone|streak)\b"),
+]
+
+
+def keyword_route(text: str) -> list[dict]:
+    """Rule-based supervisor, used when the LLM router is unavailable."""
+    import re
+
+    t = text.lower()
+    steps = [{"agent": name, "reason": "matched keywords"} for name, pattern in KEYWORDS if re.search(pattern, t)]
+    if re.search(r"\b(what|which|should|how much|is|are|can|suggest|recommend)\b.*\?|\b(dinner|lunch|breakfast) idea",
+                 t) and not any(s["agent"] in ("nutritionist", "meal_planner") for s in steps):
+        steps.append({"agent": "nutritionist", "reason": "matched a question"})
+    return steps[:MAX_HANDOFFS] or [{"agent": "nutritionist", "reason": "general nutrition question"}]
+
+
+class CoachState(TypedDict, total=False):
+    messages: Annotated[list[BaseMessage], add_messages]
+    user_id: int
+    profile: str
+    context: str
+    sources: list[dict]
+    model: str
+    question: str
+    turn_start: int
+    route: list[dict]
+    queue: list[dict]
+    next: str
 
 
 def _retrieve(state: CoachState) -> dict:
@@ -278,27 +366,74 @@ def _retrieve(state: CoachState) -> dict:
     query = " ".join([question, answers.get("goal", "").replace("_", " "),
                       " ".join(c.replace("_", " ") for c in answers.get("conditions", []))])
     hits = get_rag().knowledge.search(query, k=4)
-    return {"profile": store.profile_text(uid),
-            "context": "\n\n".join(f"[{h['source']}] {h['text']}" for h in hits),
+    return {"profile": store.profile_text(uid), "question": question, "turn_start": len(state["messages"]) - 1,
+            "route": [], "queue": [], "context": "\n\n".join(f"[{h['source']}] {h['text']}" for h in hits),
             "sources": [{"source": h["source"], "score": h["score"], "text": h["text"][:300]} for h in hits]}
 
 
-def build_graph(uid: int):
-    tools, scratch = build_tools(uid)
-    answers = store.get_profile(uid)["answers"]
+def _turn(state: CoachState) -> list[BaseMessage]:
+    return state["messages"][state.get("turn_start", 0):]
+
+
+def _specialist_answers(state: CoachState) -> list[AIMessage]:
+    return [m for m in _turn(state) if isinstance(m, AIMessage) and not m.tool_calls and m.name in AGENTS
+            and text_of(m).strip()]
+
+
+def _supervisor(state: CoachState) -> dict:
+    """Plans the hand-offs once per message (one LLM call), then dispatches them one by one."""
+    if not state.get("route"):
+        roster = "\n".join(f"- {k}: {v['about']}" for k, v in AGENTS.items())
+        try:
+            _, decision = invoke_with_fallback(
+                lambda llm: llm.with_structured_output(Route),
+                [SystemMessage(SUPERVISOR_PROMPT.format(roster=roster)),
+                 HumanMessage(f"User's latest message: {state['question']}")])
+            seen, queue = set(), []
+            for step in decision.steps:
+                if step.agent not in seen:
+                    seen.add(step.agent)
+                    queue.append({"agent": step.agent, "reason": step.reason})
+            if not queue:
+                raise ValueError("empty route")
+            by = "supervisor (Gemini)"
+        except Exception as exc:
+            log.warning("Supervisor LLM failed, using keyword routing: %s", str(exc)[:150])
+            queue, by = keyword_route(state["question"]), "supervisor (rules)"
+        queue = [{**q, "label": AGENTS[q["agent"]]["label"], "by": by} for q in queue[:MAX_HANDOFFS]]
+    else:
+        queue = state.get("queue", [])
+    if not queue:
+        return {"next": "FINISH", "queue": []}
+    head, rest = queue[0], queue[1:]
+    return {"next": head["agent"], "queue": rest, "route": [*state.get("route", []), head]}
+
+
+def _make_specialist(name: str, tools: list, answers: dict):
+    """One specialist = a LangGraph subgraph: agent (Gemini with its own tools) <-> ToolNode, until it answers."""
+    spec = AGENTS[name]
+    own = [t for t in tools if t.name in spec["tools"]]
 
     def agent(state: CoachState) -> dict:
-        system = SystemMessage(SYSTEM_PROMPT.format(
+        system = SystemMessage(spec["prompt"] + "\n\n" + SYSTEM_PROMPT.format(
             today=today().strftime("%A %d %B %Y"), profile=state["profile"], context=state["context"],
             diet=answers.get("diet", "not set").replace("_", " "),
             conditions=", ".join(answers.get("conditions", [])) or "none"))
-        rounds = sum(1 for m in state["messages"] if isinstance(m, AIMessage) and m.tool_calls)
+        others = [m for m in _specialist_answers(state) if m.name != name]
+        handoff = ([HumanMessage("Other specialists already handled part of this request:\n" + "\n".join(
+            f"- {m.name}: {text_of(m)[:400]}" for m in others) + f"\nNow do your part as the {spec['label']}.")]
+                   if others else [])
+        rounds = sum(1 for m in _turn(state) if isinstance(m, AIMessage) and m.tool_calls and m.name == name)
+        history = [m for m in state["messages"] if not (isinstance(m, AIMessage) and m.name in AGENTS
+                                                        and m.name != name and not m.tool_calls)]
         if rounds >= MAX_TOOL_ROUNDS:
-            model, response = invoke_with_fallback(lambda llm: llm, [system, *state["messages"], HumanMessage(
+            model, response = invoke_with_fallback(lambda llm: llm, [system, *history, *handoff, HumanMessage(
                 "Answer the user now using the tool results above. Do not call more tools.")])
             response = AIMessage(text_of(response))
         else:
-            model, response = invoke_with_fallback(lambda llm: llm.bind_tools(tools), [system, *state["messages"]])
+            model, response = invoke_with_fallback(lambda llm: llm.bind_tools(own),
+                                                   [system, *history, *handoff])
+        response.name = name
         return {"messages": [response], "model": model}
 
     def route(state: CoachState) -> str:
@@ -306,19 +441,56 @@ def build_graph(uid: int):
         return "tools" if isinstance(last, AIMessage) and last.tool_calls else END
 
     g = StateGraph(CoachState)
-    g.add_node("retrieve", _retrieve)
     g.add_node("agent", agent)
-    g.add_node("tools", ToolNode(tools))
-    g.add_edge(START, "retrieve")
-    g.add_edge("retrieve", "agent")
+    g.add_node("tools", ToolNode(own))
+    g.add_edge(START, "agent")
     g.add_conditional_edges("agent", route, {"tools": "tools", END: END})
     g.add_edge("tools", "agent")
+    return g.compile()
+
+
+def _finalize(state: CoachState) -> dict:
+    """With one specialist its answer is the reply; with several, merge them into one message."""
+    answers = _specialist_answers(state)
+    if len(answers) <= 1:
+        return {}
+    joined = "\n\n".join(f"[{AGENTS[m.name]['label']}]\n{text_of(m)}" for m in answers)
+    try:
+        model, merged = invoke_with_fallback(lambda llm: llm, [
+            SystemMessage("Merge these specialist replies into one concise answer for the user, in markdown. Keep "
+                          "every fact, number and logged item; drop repetition; don't mention the specialists."),
+            HumanMessage(f"User asked: {state['question']}\n\n{joined}")])
+        text = text_of(merged)
+    except Exception:
+        text = "\n\n".join(text_of(m) for m in answers)
+    msg = AIMessage(text)
+    msg.name = "supervisor"
+    return {"messages": [msg]}
+
+
+def build_graph(uid: int):
+    """START -> retrieve -> supervisor -> {nutritionist | meal_planner | food_logger | fitness_coach} ->
+    supervisor -> ... -> finalize -> END. Each specialist is its own tool-calling subgraph."""
+    tools, scratch = build_tools(uid)
+    answers = store.get_profile(uid)["answers"]
+    g = StateGraph(CoachState)
+    g.add_node("retrieve", _retrieve)
+    g.add_node("supervisor", _supervisor)
+    for name in AGENTS:
+        g.add_node(name, _make_specialist(name, tools, answers))
+        g.add_edge(name, "supervisor")
+    g.add_node("finalize", _finalize)
+    g.add_edge(START, "retrieve")
+    g.add_edge("retrieve", "supervisor")
+    g.add_conditional_edges("supervisor", lambda s: "finalize" if s["next"] == "FINISH" else s["next"],
+                            {**{n: n for n in AGENTS}, "finalize": "finalize"})
+    g.add_edge("finalize", END)
     return g.compile(), scratch
 
 
 def _steps(messages: list[BaseMessage]) -> list[dict]:
     results = {m.tool_call_id: text_of(m) for m in messages if isinstance(m, ToolMessage)}
-    return [{"tool": c["name"], "args": c["args"], "result": results.get(c["id"], "")[:400]}
+    return [{"agent": m.name or "", "tool": c["name"], "args": c["args"], "result": results.get(c["id"], "")[:400]}
             for m in messages if isinstance(m, AIMessage) for c in m.tool_calls]
 
 
@@ -334,7 +506,10 @@ def fallback_answer(uid: int, question: str) -> dict:
         parts.append("**Matching foods:**\n" + "\n".join(
             f"- {f['name']}: {round(f['calories'] * f['serving_g'] / 100)} kcal per {f['serving_label']} "
             f"({f['serving_g']:g} g), protein {round(f['protein'] * f['serving_g'] / 100, 1)} g" for f in foods))
-    return {"answer": "\n\n".join(parts), "steps": [], "sources": state["sources"], "model": "fallback (no LLM)"}
+    agents = [{**r, "label": AGENTS[r["agent"]]["label"], "by": "supervisor (rules, offline)"}
+              for r in keyword_route(question)]
+    return {"answer": "\n\n".join(parts), "steps": [], "sources": state["sources"], "model": "fallback (no LLM)",
+            "agents": agents}
 
 
 def ask_coach(uid: int, question: str) -> dict:
@@ -352,7 +527,7 @@ def ask_coach(uid: int, question: str) -> dict:
                                  config={"recursion_limit": MAX_STEPS})
             answer = text_of(state["messages"][-1]).strip() or "I couldn't produce an answer. Please rephrase."
             result = {"answer": answer, "steps": _steps(state["messages"][len(prior):]), "sources": state["sources"],
-                      "model": f"Gemini ({state.get('model', '?')})"}
+                      "model": f"Gemini ({state.get('model', '?')})", "agents": state.get("route", [])}
             plan, saved_plan = scratch.get("plan"), scratch.get("saved_plan_id")
         except Exception as exc:
             log.exception("Agent failed, using fallback")
@@ -363,7 +538,7 @@ def ask_coach(uid: int, question: str) -> dict:
     result["seconds"] = round(time.time() - started, 1)
     store.add_chat(uid, "assistant", result["answer"],
                    {"steps": result["steps"], "sources": result["sources"], "model": result["model"],
-                    "seconds": result["seconds"]})
+                    "agents": result["agents"], "seconds": result["seconds"]})
     return result
 
 

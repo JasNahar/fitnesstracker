@@ -127,5 +127,6 @@ def status():
     from ..db import URL
 
     return {"agentic": bool(LLMS), "llm": [f"Gemini ({n})" for n, _ in LLMS] or ["none (offline mode)"],
-            "rag": get_rag().status(), "framework": "LangGraph",
+            "rag": get_rag().status(), "framework": "LangGraph", "architecture": "multi-agent (supervisor + specialists)",
+            "agents": ["supervisor", "nutritionist", "meal_planner", "food_logger", "fitness_coach"],
             "database": "postgres" if URL.startswith("postgresql") else "sqlite"}

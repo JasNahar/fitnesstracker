@@ -747,14 +747,22 @@ function drawWeightChart(p) {
 const ASK = ["How much protein do I still need today?", "Log 2 idli and sambar for breakfast", "Make me a 1-day high-protein veg plan",
   "Is poha good for diabetes?", "I walked for 40 minutes", "What should I eat for dinner?"];
 
+const AGENT_ICON = { nutritionist: "🥗", meal_planner: "📅", food_logger: "📝", fitness_coach: "🏃", supervisor: "🧭" };
+const agentName = (a) => (AGENT_ICON[a.agent] || "🤖") + " " + esc(a.label || a.agent);
+
 function msgHtml(m) {
   if (m.role === "user") return `<div class="msg user">${esc(m.content)}</div>`;
   const meta = m.meta || {};
   const steps = meta.steps || [];
   const sources = meta.sources || [];
-  return `<div class="msg assistant">${md(m.content)}
-    ${steps.length ? `<details><summary>Agent used ${steps.length} tool${steps.length > 1 ? "s" : ""}: ${[...new Set(steps.map((s) => s.tool))].join(", ")}</summary>
-      ${steps.map((s) => `<pre>${esc(s.tool)}(${esc(JSON.stringify(s.args))})\n→ ${esc(String(s.result).slice(0, 220))}</pre>`).join("")}</details>` : ""}
+  const agents = meta.agents || [];
+  const labels = Object.fromEntries(agents.map((a) => [a.agent, a.label]));
+  return `<div class="msg assistant">
+    ${agents.length ? `<div class="agent-route" title="${esc(agents[0].by || "supervisor")}">${agents.map((a) => `<span class="agent-chip" title="${esc(a.reason)}">${agentName(a)}</span>`).join('<span class="muted">→</span>')}</div>` : ""}
+    ${md(m.content)}
+    ${agents.length ? `<details><summary>How the agents split this</summary>${agents.map((a, i) => `<pre>${i + 1}. ${esc(a.label)}: ${esc(a.reason || "")}</pre>`).join("")}<pre>Routed by ${esc(agents[0].by || "supervisor")}</pre></details>` : ""}
+    ${steps.length ? `<details><summary>${steps.length} tool call${steps.length > 1 ? "s" : ""}: ${[...new Set(steps.map((s) => s.tool))].join(", ")}</summary>
+      ${steps.map((s) => `<pre>${s.agent ? `[${esc(labels[s.agent] || s.agent)}] ` : ""}${esc(s.tool)}(${esc(JSON.stringify(s.args))})\n→ ${esc(String(s.result).slice(0, 220))}</pre>`).join("")}</details>` : ""}
     ${sources.length ? `<details><summary>${sources.length} sources from the knowledge base</summary>${sources.map((s) => `<pre>${esc(s.source)} (score ${r1(s.score * 10) / 10})\n${esc(s.text.slice(0, 200))}</pre>`).join("")}</details>` : ""}
     ${meta.model ? `<div class="muted small" style="margin-top:6px">${esc(meta.model)}${meta.seconds ? ` · ${meta.seconds}s` : ""}</div>` : ""}
     ${m.plan ? `<button class="btn small" style="margin-top:8px" data-act="openchatplan">Open this plan</button>` : ""}</div>`;
@@ -764,7 +772,7 @@ async function viewCoach() {
   const history = await api("/coach/history");
   app.innerHTML = `
     <div class="card chat">
-      <div class="card-head"><div><h2>AI coach</h2><span class="muted small">A LangGraph agent that can read your logs, search Indian foods, log meals and workouts, and build plans.</span></div>
+      <div class="card-head"><div><h2>AI coach</h2><span class="muted small">A team of LangGraph agents: a supervisor sends each message to the 🥗 Nutritionist, 📅 Meal planner, 📝 Food logger or 🏃 Fitness coach.</span></div>
         <button class="btn ghost small" data-act="clearchat">Clear chat</button></div>
       <div class="chat-log" id="chatLog">${history.length ? history.map(msgHtml).join("") :
         `<div class="empty"><h3>Namaste, ${esc(S.me.user.name.split(" ")[0])} 👋</h3><p>Ask about food, your targets, or tell me what you ate and I'll log it.</p></div>`}</div>
@@ -778,7 +786,7 @@ async function viewCoach() {
   const send = async (text) => {
     if (!text.trim()) return;
     $(".empty", log)?.remove();
-    log.insertAdjacentHTML("beforeend", msgHtml({ role: "user", content: text }) + `<div class="msg assistant typing" id="typing">Thinking</div>`);
+    log.insertAdjacentHTML("beforeend", msgHtml({ role: "user", content: text }) + `<div class="msg assistant typing" id="typing">🧭 Supervisor is routing your message</div>`);
     log.scrollTop = log.scrollHeight;
     const btn = $(".chat-form button");
     btn.disabled = true;
@@ -786,7 +794,7 @@ async function viewCoach() {
       const r = await api("/coach/chat", { method: "POST", body: { message: text } });
       $("#typing")?.remove();
       if (r.plan) lastPlan = { ...r.plan, title: "Plan from the coach", id: r.saved_plan_id || null, kind: "coach" };
-      log.insertAdjacentHTML("beforeend", msgHtml({ role: "assistant", content: r.answer, plan: r.plan, meta: { steps: r.steps, sources: r.sources, model: r.model, seconds: r.seconds } }));
+      log.insertAdjacentHTML("beforeend", msgHtml({ role: "assistant", content: r.answer, plan: r.plan, meta: { steps: r.steps, sources: r.sources, model: r.model, seconds: r.seconds, agents: r.agents } }));
       if ((r.steps || []).some((s) => /^log_|remove_/.test(s.tool))) S.me = await api("/me");
     } catch (e) {
       $("#typing")?.remove();

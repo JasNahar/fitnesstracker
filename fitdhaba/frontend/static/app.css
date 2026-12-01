@@ -208,6 +208,8 @@ textarea.input { resize: vertical; min-height: 84px; }
 .msg pre { white-space: pre-wrap; font-size: .78rem; background: var(--surface); padding: 6px 8px; border-radius: 8px; margin: 4px 0; }
 .chat-form { display: flex; gap: 10px; border-top: 1px solid var(--line); padding-top: 12px; }
 .suggest { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 10px; }
+.agent-route { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 8px; }
+.agent-chip { background: var(--surface); border: 1px solid var(--line); border-radius: 999px; padding: 2px 10px; font-size: .8rem; font-weight: 600; }
 .typing::after { content: "…"; animation: blink 1s steps(3) infinite; }
 @keyframes blink { 50% { opacity: .2; } }
 

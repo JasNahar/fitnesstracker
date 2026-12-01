@@ -161,3 +161,21 @@ def test_input_validation():
     assert client.post("/api/weight", json={"weight_kg": 70, "day": "2099-01-01"}, headers=h).status_code == 422
     assert client.get("/api/foods?q=zzzzqqq", headers=h).json() == []
     assert client.post("/api/plans", json={"title": "x", "plan": {}}, headers=h).status_code == 422
+
+
+def test_multi_agent_graph_and_routing():
+    from app.agent import AGENTS, build_graph, keyword_route
+
+    h = signup("graph@example.test")
+    client.put("/api/profile", json=ANSWERS, headers=h)
+    uid = client.get("/api/me", headers=h).json()["user"]["id"]
+    graph, _ = build_graph(uid)
+    nodes = set(graph.get_graph().nodes)
+    assert {"retrieve", "supervisor", "finalize", *AGENTS} <= nodes
+    assert [s["agent"] for s in keyword_route("I had 2 idli, what should I eat for dinner?")] == ["food_logger",
+                                                                                                    "nutritionist"]
+    assert keyword_route("I walked 30 minutes")[0]["agent"] == "fitness_coach"
+    assert keyword_route("make a 3 day diet plan")[0]["agent"] == "meal_planner"
+    chat = client.post("/api/coach/chat", json={"message": "I ran 20 minutes"}, headers=h).json()
+    assert chat["agents"][0]["agent"] == "fitness_coach"
+    assert "multi-agent" in client.get("/api/status").json()["architecture"]
