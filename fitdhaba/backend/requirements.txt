@@ -6,3 +6,5 @@ langchain-core==1.8.5
 langgraph==1.2.24
 langchain-google-genai==4.5.3
 chromadb==1.5.9
+sqlalchemy==2.0.44
+psycopg[binary]==3.2.12

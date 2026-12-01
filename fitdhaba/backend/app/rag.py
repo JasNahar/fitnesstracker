@@ -20,7 +20,7 @@ from pathlib import Path
 
 import chromadb
 
-from .foods_data import FOODS
+from .foods import FOODS
 
 log = logging.getLogger("fitdhaba.rag")
 
@@ -110,80 +110,30 @@ class Embedder:
 # --- Documents ----------------------------------------------------------------------------------
 
 
-NON_VEG = re.compile(r"\b(chicken|mutton|lamb|meat|keema|kheema|fish|prawns?|shrimps?|crab|egg|eggs|omelette|omelet|"
-                     r"liver|pork|bacon|ham|beef|tuna|salmon|sardines?|mackerel|murgh|gosht|machli|anda|boti|kebab|chops|jhinga|meatballs?)\b", re.I)
-SNACK_CATEGORIES = {"snacks", "biscuit", "chocolate", "sweets", "cake", "waffle", "icereames", "sunfeast"}
-DRINK_WORDS = re.compile(r"\b(tea|chai|coffee|juice|lassi|milkshake|shake|soda|drink|smoothie|buttermilk|chaas|"
-                         r"sherbet|sharbat|panna|soup)\b", re.I)
-
-
-def food_tags(f: dict) -> list[str]:
-    """Descriptive tags derived from the name and numbers, so semantic queries can match them.
-    The vegetarian tag is a name-based heuristic, not a certification."""
-    cal = f["calories"] or 1
-    tags = ["non vegetarian" if NON_VEG.search(f["name"]) else "vegetarian"]
-    if f["source"] == "Packaged":
-        tags.append("packaged processed")
-        if f.get("category", "").lower() in SNACK_CATEGORIES:
-            tags.append("snack")
-    else:
-        tags.append("home cooked indian dish")
-    if DRINK_WORDS.search(f["name"]) or f.get("category", "").lower() == "juice":
-        tags.append("drink beverage")
-    if f["protein"] * 4 / cal >= 0.20 or f["protein"] >= 15:
-        tags.append("high protein")
-    if cal <= 120:
-        tags.append("low calorie light")
-    if cal >= 400:
-        tags.append("calorie dense")
-    if f["fiber"] >= 5:
-        tags.append("high fibre fiber")
-    if f["iron"] >= 3:
-        tags.append("iron rich good for anemia")
-    if f["calcium"] >= 150:
-        tags.append("calcium rich")
-    if f["sodium"] >= 600:
-        tags.append("high sodium salty avoid for hypertension")
-    elif f["sodium"] <= 120:
-        tags.append("low sodium good for hypertension")
-    if f["sugar"] >= 15:
-        tags.append("high sugar sweet avoid for diabetes")
-    if f["carbs"] * 4 / cal <= 0.35 and f["sugar"] < 8:
-        tags.append("low carb diabetes friendly")
-    if f["fat"] * 9 / cal >= 0.5:
-        tags.append("high fat")
-    return tags
-
-
 def food_document(f: dict) -> str:
-    unit = "per 100 g" if f["source"] == "Packaged" else "per serving"
-    who = f" by {f['brand']}, {f['category'].lower()}" if f.get("brand") else ""
+    """The text the agent reads for a retrieved food: per-100 g nutrients plus the household portion."""
+    who = f" by {f['brand']}" if f.get("brand") else ""
+    flags = [k.replace("high_", "high in ") for k in ("high_fat", "high_sugar", "high_salt") if f[k]]
     return (
-        f"{f['name']} ({f['source'].lower()}{who}). {round(f['calories'])} kcal {unit}; protein {f['protein']} g, "
-        f"carbs {f['carbs']} g, fat {f['fat']} g, fibre {f['fiber']} g, sugar {f['sugar']} g, sodium {round(f['sodium'])} mg, "
-        f"calcium {round(f['calcium'])} mg, iron {f['iron']} mg. Tags: {', '.join(food_tags(f)) or 'balanced'}."
+        f"{f['name']}{who} ({f['source'].lower()}, {f['food_group'].lower()}, {f['region']}, "
+        f"{f['diet'].replace('_', '-')}). Per 100 g: {round(f['calories'])} kcal, protein {f['protein']} g, "
+        f"carbs {f['carbs']} g, fat {f['fat']} g, fibre {f['fiber']} g, sugar {f['sugar']} g, sodium "
+        f"{round(f['sodium'])} mg, calcium {round(f['calcium'])} mg, iron {f['iron']} mg. Typical portion "
+        f"{f['serving_label']} = {f['serving_g']:g} g ({round(f['calories'] * f['serving_g'] / 100)} kcal). "
+        f"Glycaemic band {f['gi_band']}. {'FSA flags: ' + ', '.join(flags) + '. ' if flags else ''}"
+        f"Tags: {', '.join(f['tags']) or 'balanced'}. Good for: {', '.join(f['meal_slots'])}."
     )
 
 
 def food_embedding_text(f: dict) -> str:
-    """What the local embedding sees: words only, no numbers (they add noise to a bag-of-words vector)."""
-    extra = f" {f.get('brand', '')} {f.get('category', '')}" if f["source"] == "Packaged" else ""
-    tags = " ".join(food_tags(f))
-    return f"{f['name']} {f['name']}{extra}. {tags}"
-
-
-def name_matches(query: str, limit: int = 40) -> list[dict]:
-    """Foods whose name contains every (stemmed) word of the query, shortest names first."""
-    words = [_stem(w) for w in re.findall(r"[a-z0-9]+", query.lower()) if w not in STOPWORDS]
-    if not words or len(words) > 4:
-        return []
-    out = []
-    for f in FOODS:
-        name = f["name"].lower()
-        if all(re.search(rf"\b{re.escape(w)}", name) for w in words):
-            out.append(f)
-    out.sort(key=lambda f: (f["source"] != "Home-cooked", len(f["name"])))
-    return out[:limit]
+    """What the local embedding sees: descriptive words only (numbers are noise for bag-of-words)."""
+    words = [f["name"], f["name"], f.get("brand", ""), f["food_group"], f["region"], f["diet"].replace("_", " "),
+             " ".join(f["meal_slots"]), " ".join(f["tags"]), f"{f['gi_band']} glycaemic"]
+    if f["diet"] in ("vegan", "vegetarian"):
+        words.append("veg vegetarian")
+    if f["source"] == "Packaged":
+        words.append("packaged processed " + f.get("category", ""))
+    return ". ".join(w for w in words if w)
 
 
 def chunk_text(text: str, size: int = CHUNK_SIZE, overlap: int = CHUNK_OVERLAP) -> list[str]:
@@ -268,7 +218,7 @@ class Collection:
 
 
 def _food_meta(f: dict) -> dict:
-    return {"food_id": f["id"], "name": f["name"], "source": f["source"]}
+    return {"food_id": f["id"], "name": f["name"], "source": f["source"], "diet": f["diet"]}
 
 
 class FoodRAG:

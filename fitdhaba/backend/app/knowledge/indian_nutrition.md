@@ -28,4 +28,4 @@ Adults need about 1000 mg calcium a day. Sources: milk, curd, buttermilk, paneer
 Many Indian packaged snacks are very high in sodium: namkeen and bhujia often have 500-900 mg per 100 g, instant noodles 800-1200 mg per pack, and pickles can exceed 1500 mg per 100 g. Read labels: under 120 mg per 100 g is low sodium, over 600 mg per 100 g is high.
 
 ## Reading nutrition values in this app
-Home-cooked dish values come from the Indian Food Nutrition dataset and are per typical serving of that dish. Packaged food values come from the product label and are per 100 g. The quantity field multiplies these values, so 2 means two servings (or 200 g of a packaged food).
+All food values in FitDhaba are per 100 g, for both home-cooked dishes and packaged products. Each food also has a typical household portion, such as 1 roti = 40 g, 1 katori of dal or sabzi = 150 g, 1 plate of rice = 150 g, 1 glass = 200 ml, 1 idli = 40 g, 1 dosa = 100 g. Logging uses grams or portions, so 2 rotis = 80 g.

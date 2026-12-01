@@ -1,0 +1,123 @@
+{
+  "rows": 1821,
+  "by_source": {
+    "Home-cooked": 1014,
+    "Packaged": 807
+  },
+  "by_food_group": {
+    "Beverages": 163,
+    "Meals": 604,
+    "Sauces & Condiments": 165,
+    "Sweets & Desserts": 377,
+    "Dairy": 56,
+    "Snacks": 208,
+    "Biscuits & Bakery": 248
+  },
+  "by_diet": {
+    "vegan": 980,
+    "vegetarian": 636,
+    "eggetarian": 96,
+    "non_vegetarian": 109
+  },
+  "by_region": {
+    "Pan-Indian": 741,
+    "North Indian": 222,
+    "South Indian": 93,
+    "East Indian": 19,
+    "West Indian": 28,
+    "Packaged": 718
+  },
+  "by_gi_band": {
+    "low": 741,
+    "medium": 481,
+    "high": 599
+  },
+  "high_flags": {
+    "high_fat": 595,
+    "high_sugar": 454,
+    "high_salt": 162
+  },
+  "fixes": {
+    "sodium_blanked": 35,
+    "kj_fixed": 4,
+    "rescaled_to_100g": 72,
+    "implausible_dropped": 32,
+    "duplicates_dropped": 9,
+    "zero_calorie_dropped": 4,
+    "macros_rescaled_to_energy": 34,
+    "frying_oil_capped": 117
+  },
+  "examples": {
+    "sodium_blanked": [
+      "Clear tomato soup (Tamatar ka soup)",
+      "Lentil soup",
+      "Chicken consomme (Clear chicken soup)",
+      "Cream of tomato soup",
+      "Cream of green peas soup",
+      "Cream of spinach soup",
+      "Cream of mixed vegetable soup",
+      "Cream of mushroom soup",
+      "Chicken sweet corn soup",
+      "Minestrone soup"
+    ],
+    "kj_fixed": [
+      "Monster-S The Doctor Imported Energy Drink",
+      "Dr Pepper Sparkling Fruit Flavour Soft Drink",
+      "Dnv Appalam",
+      "Betty Crocker Triple Chocolate Brownie Instant Cake Mix Powder"
+    ],
+    "implausible_dropped": [
+      "Britannia Good Day Chunkies Chocochip Cookie",
+      "Britannia Good Day Chunkies Coconut Cookies",
+      "Bloody Bubbly Cream Soda",
+      "Bloody Bubbly Litchi Soda",
+      "Bloody Bubbly Lemon Soda",
+      "No filter 100% juice strawberry",
+      "Tata Cold Coffee Belgian Chocolate Iced Coffee, Rich & Creamy, Flavoured Milk",
+      "Let's Try Pepper Murukku Sticks",
+      "Haldiram's Halke Fulke - Salted Potato Chips",
+      "Cadbury Bournville Cranberry 50% Dark CHOCOLATE BAR"
+    ],
+    "duplicates_dropped": [
+      "Nutrisum Oats Cookies",
+      "Britannia Milk Bikis Biscuits",
+      "Raw Pressery Valencia Orange Fruit Juice",
+      "Lay's American Cream & Onion Potato Chips",
+      "Lay's India's Magic Masala Potato Chips",
+      "Sweet Karam Coffee Andhra Spicy Murukku Namkeen Snacks",
+      "Guava Pulp, Sugar, Spices, and Condiments",
+      "Currychief Madras Sambar",
+      "Dairy Day Black Currant Ice Cream Tub"
+    ],
+    "zero_calorie_dropped": [
+      "Coca-Cola Zero Sugar Soft Drink",
+      "Thums Up X Force",
+      "Sri Sri Tattva Candy - Amla, Delicious, Healthy & Digestive",
+      "Surya Panipuri Masala"
+    ],
+    "macros_rescaled_to_energy": [
+      "Clear tomato soup (Tamatar ka soup)",
+      "Lentil soup",
+      "Chicken consomme (Clear chicken soup)",
+      "Cream of mixed vegetable soup",
+      "Cream of mushroom soup",
+      "Chicken sweet corn soup",
+      "Minestrone soup",
+      "Egg drop soup",
+      "French onion soup",
+      "Talaumein soup"
+    ],
+    "frying_oil_capped": [
+      "Sesame toast",
+      "Chinese cabbage and meat ball soup",
+      "Poori",
+      "Spinach poori (Palak poori)",
+      "Methi poori",
+      "Dal stuffed poori",
+      "Potato stuffed poori (Aloo ki poori)",
+      "Paneer pulao",
+      "Spaghetti and cheese balls in tomato sauce",
+      "Bhatura"
+    ]
+  }
+}

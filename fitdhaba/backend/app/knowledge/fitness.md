@@ -1,7 +1,7 @@
 # Fitness, activity and habits
 
 ## Calorie targets in this app
-Basal metabolic rate (BMR) is calculated with the Mifflin-St Jeor equation: 10 x weight (kg) + 6.25 x height (cm) - 5 x age, plus 5 for men or minus 161 for women. Total daily energy expenditure (TDEE) multiplies BMR by an activity factor: sedentary 1.2, light 1.375, moderate 1.55, active 1.725, athlete 1.9. Weight loss goals subtract 500 kcal, muscle gain adds 300, athletic performance adds 200. The target never goes below 1200 kcal. Macro splits change by health condition, for example diabetes uses 30% protein, 35% carbs, 35% fat and hypertension caps sodium at 1500 mg.
+BMR uses the Mifflin-St Jeor equation: 10 x weight (kg) + 6.25 x height (cm) - 5 x age, plus 5 for men or minus 161 for women. TDEE multiplies BMR by the activity factor (sedentary 1.2, light 1.375, moderate 1.55, active 1.725, athlete 1.9). Weight loss subtracts about 275, 550 or 825 kcal a day for a slow, normal or fast pace (0.25, 0.5 or 0.75 kg a week); muscle gain adds 300 kcal. Protein is set per kg of body weight: 1.0 g/kg to maintain, 1.4 for weight loss, 1.6 for athletes, 1.8 for muscle gain and 0.7 for kidney disease. Fat is 25-35% of calories depending on condition; carbohydrates make up the rest. Sodium is capped at 2,000 mg, or 1,500 mg with hypertension, heart or kidney disease.
 
 ## Physical activity guidelines
 WHO recommends adults do 150-300 minutes of moderate aerobic activity (brisk walking, cycling, dancing) or 75-150 minutes of vigorous activity per week, plus muscle-strengthening exercises on two or more days. Yoga and suryanamaskar improve flexibility and can count toward activity. Break up long sitting periods every 30-60 minutes. A 10-15 minute walk after meals improves blood sugar control.

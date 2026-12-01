@@ -1,122 +1,150 @@
-"""Offline tests (no API key needed): food data, RAG retrieval, agent tools, and the API."""
+"""Offline tests (no API key needed): dataset pipeline, targets, planner, RAG, agent tools and the API."""
 import os
 import sys
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 os.environ.pop("GOOGLE_API_KEY", None)
 os.environ.pop("GEMINI_API_KEY", None)
-os.environ["DB_PATH"] = str(Path(__file__).resolve().parent / "test.db")
+os.environ.pop("DATABASE_URL", None)
+os.environ["DB_PATH"] = str(Path(tempfile.mkdtemp()) / "test.db")
 sys.path.insert(0, str(ROOT / "fitdhaba" / "backend"))
+sys.path.insert(0, str(ROOT))
 
-import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
 
-from app.agent import ask_coach, build_tools, search_foods_impl  # noqa: E402
-from app.foods_data import FOODS  # noqa: E402
+from app.agent import _local_plan_request, build_tools, search_foods_impl  # noqa: E402
+from app.foods import FOODS, diet_ok, name_search  # noqa: E402
 from app.main import app  # noqa: E402
-from app.rag import food_tags, get_rag  # noqa: E402
+from app.nutrition import bmi_category, compute_targets  # noqa: E402
+from app.planner import generate_plan  # noqa: E402
+from app.rag import get_rag  # noqa: E402
 
 client = TestClient(app)
-PROFILE = {"user_id": "t1", "age": 30, "gender": "female", "weight": 60, "height": 162,
-           "activity": "moderate", "goal": "weight_loss", "condition": "hypertension"}
+ANSWERS = {"name": "Test", "age": 30, "gender": "female", "height_cm": 160, "weight_kg": 70, "target_weight_kg": 62,
+           "activity": "light", "goal": "weight_loss", "pace": "normal", "diet": "vegetarian",
+           "cuisine": ["South Indian"], "conditions": ["hypertension"], "likes": "idli", "dislikes": "karela",
+           "allergies": "", "meals_per_day": 4}
 
 
-@pytest.fixture(scope="module", autouse=True)
-def cleanup():
-    yield
-    Path(os.environ["DB_PATH"]).unlink(missing_ok=True)
+def signup(email="a@example.test"):
+    r = client.post("/api/auth/signup", json={"name": "Test", "email": email, "password": "password123"})
+    assert r.status_code == 200, r.text
+    return {"Authorization": "Bearer " + r.json()["token"]}
 
 
-def test_foods_loaded():
-    assert len(FOODS) > 1800
-    assert {"Home-cooked", "Packaged"} == {f["source"] for f in FOODS}
+# --- Dataset pipeline ------------------------------------------------------------------------------
+
+def test_dataset_is_clean_and_per_100g():
+    assert len(FOODS) > 1500
+    for f in FOODS:
+        assert 0 < f["calories"] <= 900
+        atwater = 4 * (f["protein"] + f["carbs"]) + 9 * f["fat"]
+        assert atwater - f["calories"] <= max(60, 0.35 * atwater) + 1, f["name"]
+        assert f["diet"] in ("vegan", "vegetarian", "eggetarian", "non_vegetarian")
+        assert f["serving_g"] > 0 and f["meal_slots"]
 
 
-def test_rag_collections_built():
-    status = get_rag().status()
-    assert status["foods"]["documents"] == len(FOODS)
-    assert status["knowledge"]["documents"] > 10
+def test_diet_filters():
+    chicken = next(f for f in FOODS if "chicken" in f["name"].lower())
+    assert chicken["diet"] == "non_vegetarian" and not diet_ok(chicken, "vegetarian")
+    assert all(not f["jain_friendly"] for f in FOODS if "potato" in f["name"].lower() and f["source"] == "Home-cooked")
 
 
-def test_food_search_finds_names_and_applies_filters():
-    assert any("Roti" in f["name"] for f in search_foods_impl("roti", limit=5))
-    assert search_foods_impl("palak paneer", limit=1)[0]["name"] == "Spinach paneer (Palak paneer)"
-    low = search_foods_impl("", max_sodium=50, source="packaged", limit=10)
-    assert low and all(f["sodium"] <= 50 and f["source"] == "Packaged" for f in low)
-    veg = search_foods_impl("curry", vegetarian_only=True, limit=20)
-    assert not any("chicken" in f["name"].lower() for f in veg)
+def test_name_search_prefers_exact():
+    assert name_search("roti")[0]["name"] == "Chapati/Roti"
+    assert name_search("idli")[0]["name"] == "Idli"
 
 
-def test_knowledge_retrieval_is_relevant():
-    hits = get_rag().knowledge.search("how much salt with high blood pressure", k=2)
-    assert "Hypertension" in hits[0]["source"]
+# --- Targets and planner -----------------------------------------------------------------------------
+
+def test_targets():
+    t = compute_targets(ANSWERS)
+    assert 1200 <= t["calories"] < t["tdee"]
+    assert t["sodium"] == 1500  # hypertension
+    assert bmi_category(23.5) == "Overweight"  # Asian-Indian cut-off
 
 
-def test_tags():
-    f = dict(name="Test chicken", calories=100, protein=20, carbs=1, fat=2, fiber=0, sugar=0, sodium=900,
-             calcium=0, iron=0, source="Home-cooked")
-    tags = food_tags(f)
-    assert "non vegetarian" in tags and "high protein" in tags and any("high sodium" in t for t in tags)
-
-
-def test_profile_log_and_tools():
-    r = client.post("/api/profile", json=PROFILE)
-    assert r.status_code == 200 and r.json()["targets"]["target_sodium"] == 1500
-    tools = {t.name: t for t in build_tools("t1")}
-    roti = search_foods_impl("roti", limit=1)[0]
-    out = tools["log_food"].invoke({"food_id": roti["id"], "quantity": 2, "meal": "lunch"})
-    assert out.startswith("Logged 2")
-    today = client.get("/api/today", params={"user_id": "t1"}).json()
-    assert today["entries"] and today["consumed"]["calories"] > 0
-    assert "hypertension" in tools["get_my_profile"].invoke({})
-
-
-def test_coach_fallback_without_key():
-    res = ask_coach("t1", "what should I eat for anemia?")
-    assert res["model"].startswith("fallback")
-    assert "Anemia" in res["answer"]
-
-
-def test_status_and_frontend():
-    s = client.get("/api/status").json()
-    assert s["framework"] == "LangGraph" and s["agentic"] is False
-    assert "AI Coach" in client.get("/").text
-
-
-def test_meal_plan_respects_profile_and_preferences():
-    from app.nutrition import compute_targets
-    from app.planner import generate_plan
-    from app.rag import NON_VEG
-    from app.planner import WHEAT
-
-    p = dict(age=35, gender="male", weight=80, height=175, activity="light", goal="weight_loss", condition="celiac")
-    p.update(compute_targets(**p))
-    plan = generate_plan(p, days=3, meals_per_day=4, diet="vegetarian", avoid="mushroom", likes="dosa", seed=1)
-    names = [i["name"] for d in plan["days"] for m in d["meals"] for i in m["items"]]
-    assert len(plan["days"]) == 3 and [m["meal"] for m in plan["days"][0]["meals"]] == ["breakfast", "lunch", "snack", "dinner"]
-    assert not any(WHEAT.search(n) for n in names), names
-    assert not any(NON_VEG.search(n) for n in names)
-    assert not any("mushroom" in n.lower() for n in names)
+def test_planner_hits_calories_and_respects_diet():
+    t = compute_targets(ANSWERS)
+    plan = generate_plan(t, {"diet": "vegetarian", "conditions": ["hypertension"], "avoid": "karela"}, 2, 4, seed=7)
     for day in plan["days"]:
-        assert abs(day["totals"]["calories"] - p["target_cal"]) < p["target_cal"] * 0.3
+        assert abs(day["totals"]["calories"] - t["calories"]) <= t["calories"] * 0.15
+        for meal in day["meals"]:
+            for it in meal["items"]:
+                food = next(f for f in FOODS if f["id"] == it["food_id"])
+                assert diet_ok(food, "vegetarian") and "karela" not in food["name"].lower()
 
 
-def test_meal_plan_low_sodium_for_hypertension():
-    from app.nutrition import compute_targets
-    from app.planner import generate_plan
-
-    p = dict(age=50, gender="female", weight=70, height=158, activity="sedentary", goal="general_health",
-             condition="hypertension")
-    p.update(compute_targets(**p))
-    plan = generate_plan(p, days=7, meals_per_day=4, diet="non_vegetarian", seed=2)
-    assert all(d["totals"]["sodium"] <= 1500 for d in plan["days"])
+def test_local_plan_request():
+    out = _local_plan_request("3 day high protein south indian, no paneer", 1)
+    assert out["days"] == 3 and out["avoid"] == ["paneer"] and "high_protein" in out["focus"]
 
 
-def test_plan_api():
-    client.post("/api/profile", json=PROFILE)
-    r = client.post("/api/plan", json={"user_id": "t1", "days": 1, "diet": "eggetarian"})
-    assert r.status_code == 200 and r.json()["notes"]
-    assert client.post("/api/plan", json={"user_id": "nobody"}).status_code == 404
-    tools = {t.name: t for t in build_tools("t1")}
-    assert "Breakfast" in tools["create_meal_plan"].invoke({"days": 1})
+# --- RAG and tools --------------------------------------------------------------------------------
+
+def test_rag_retrieves_guidelines():
+    hits = get_rag().knowledge.search("how much salt with high blood pressure", k=3)
+    assert hits and any("sodium" in h["text"].lower() or "salt" in h["text"].lower() for h in hits)
+
+
+def test_search_foods_tool():
+    res = search_foods_impl("paneer", "vegetarian", limit=5)
+    assert res and all(r["diet"] != "non_vegetarian" for r in res)
+
+
+# --- API -----------------------------------------------------------------------------------------
+
+def test_auth_flow():
+    h = signup("auth@example.test")
+    assert client.get("/api/me", headers=h).json()["onboarded"] is False
+    assert client.post("/api/auth/login", json={"email": "auth@example.test", "password": "wrong"}).status_code == 401
+    assert client.post("/api/auth/login", json={"email": "AUTH@example.test", "password": "password123"}).status_code == 200
+    assert client.get("/api/me").status_code in (401, 403)
+    assert client.get("/api/today", headers=h).status_code == 409  # not onboarded yet
+
+
+def test_full_journey():
+    h = signup("journey@example.test")
+    me = client.put("/api/profile", json=ANSWERS, headers=h).json()
+    assert me["onboarded"] and me["targets"]["calories"] > 0
+    food = client.get("/api/foods?q=idli", headers=h).json()[0]
+    assert client.post("/api/log", json={"food_id": food["id"], "servings": 2, "meal": "breakfast"}, headers=h).status_code == 200
+    today = client.get("/api/today", headers=h).json()
+    assert today["totals"]["calories"] > 0 and today["meals"]["breakfast"]
+    parsed = client.post("/api/log/parse", json={"text": "2 roti and dal"}, headers=h).json()
+    assert parsed["items"] and parsed["items"][0]["matches"]
+    client.post("/api/water", json={"ml": 500}, headers=h)
+    client.post("/api/weight", json={"weight_kg": 69}, headers=h)
+    w = client.post("/api/workouts", json={"activity": "walking", "minutes": 30}, headers=h).json()
+    assert w["calories"] > 0
+    prog = client.get("/api/progress", headers=h).json()
+    assert prog["start_kg"] == 70 and prog["current_kg"] == 69 and len(prog["markers"]) == 5
+    assert 0 < prog["progress_pct"] < 100
+    plan = client.post("/api/plans/from-history", json={"days": 2, "save": True}, headers=h).json()
+    assert plan["id"] and len(plan["days"]) == 2 and plan["insights"]
+    custom = client.post("/api/plans/custom", json={"request": "south indian, no paneer", "days": 1}, headers=h).json()
+    assert custom["parsed"]["avoid"] == ["paneer"]
+    assert len(client.get("/api/plans", headers=h).json()) == 2
+    chat = client.post("/api/coach/chat", json={"message": "protein in dal?"}, headers=h).json()
+    assert chat["answer"]
+    export = client.get("/api/me/export", headers=h).json()
+    assert export["food_logs"] and export["plans"]
+    assert client.delete("/api/me", headers=h).status_code == 200
+
+
+def test_users_are_isolated():
+    a, b = signup("iso-a@example.test"), signup("iso-b@example.test")
+    client.put("/api/profile", json=ANSWERS, headers=a)
+    client.put("/api/profile", json=ANSWERS, headers=b)
+    food = client.get("/api/foods?q=dal", headers=a).json()[0]
+    log = client.post("/api/log", json={"food_id": food["id"], "grams": 150, "meal": "lunch"}, headers=a).json()
+    assert client.get("/api/today", headers=b).json()["totals"]["calories"] == 0
+    assert client.delete(f"/api/log/{log['id']}", headers=b).status_code == 404
+
+
+def test_frontend_served():
+    assert "FitDhaba" in client.get("/").text
+    assert client.get("/static/app.js").status_code == 200
+    assert "FitDhaba" in client.get("/plans").text  # SPA fallback

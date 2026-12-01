@@ -1,13 +1,30 @@
-# Indian Diet Fitness Tracker 🥗
+# Indian Diet Fitness Tracker (FitDhaba) 🥗
 
-> **Now with an AI coach:** FitDhaba includes a LangGraph agent with RAG (ChromaDB + Gemini) that answers
-> nutrition questions from the Indian food database, reads your daily log, plans meals around your targets
-> and health condition, and logs food for you from plain sentences. See [Run the app](#run-the-app).
+FitDhaba is an Indian diet and fitness tracker with accounts, an onboarding questionnaire, meal plans built
+from your history or from a custom request, a weight and workout tracker with milestone markers, and an
+agentic AI coach (LangGraph + RAG over ChromaDB + Gemini).
+
+**Live:** https://fitnesstracker-yziw.onrender.com
+
+## What you can do
+
+1. **Create an account or log in.** Accounts use email and password (scrypt hashes, signed tokens).
+2. **Answer the onboarding questions**: age, sex, height, weight, goal, target weight and pace, activity,
+   diet (vegetarian, eggetarian, non-vegetarian, vegan, Jain), cuisines, meals a day, health conditions,
+   likes, dislikes and allergies. You get daily targets from Mifflin-St Jeor and ICMR-NIN 2020.
+3. **Today**: a calorie ring, macro and limit bars, food search over 1,821 foods with household portions,
+   "describe a meal" logging, water and tips.
+4. **Meal plans**: *From my history* uses the foods you log most and fixes the gaps in your last 4 weeks.
+   *Custom* takes any request ("3-day South Indian, high protein, no paneer"). Gemini reads it, the planner
+   builds it, and the coach writes notes. Save plans and log any meal in one click.
+5. **Tracker**: weight chart with goal line and 25/50/75% milestone markers, workouts with MET-based
+   calories, WHO 150-minute bar, streaks, badges and a 4-week eating heatmap.
+6. **AI coach**: chat that reads your data, searches foods, logs meals, weights and workouts, and builds
+   plans, with every tool call and retrieved source shown.
+7. **Account menu** (avatar, top right): profile and goals, settings (name, password, theme, export data,
+   delete account) and sign out.
 
 ## Run the app
-
-The app lives in `fitdhaba/`: a FastAPI backend (`fitdhaba/backend`) that also serves the single-page
-frontend (`fitdhaba/frontend/index.html`).
 
 ```bash
 cd fitdhaba/backend
@@ -17,47 +34,43 @@ uvicorn app.main:app --reload --port 8000
 # open http://127.0.0.1:8000
 ```
 
-Without a key the app still works: tracking, search and a retrieval-only coach answer in offline mode.
+Without a key the app still works: tracking, plans and a retrieval-only coach run in offline mode.
+Without `DATABASE_URL` it stores data in SQLite; on Render it uses Postgres.
 Run the tests with `pip install pytest httpx && pytest tests`.
 
-### Agentic AI + RAG architecture
+## Indian food dataset pipeline
+
+`python pipeline/build_dataset.py` turns the two raw CSVs in `data/raw/` into `data/processed/indian_foods.csv`
+(all values per 100 g) and `pipeline_report.json`. It does the following:
+
+* **Cleans**: kJ to kcal, packaged labels to per 100 g, implausible rows dropped, soup sodium and macros
+  entered per serving fixed, and recipes that counted all the frying oil capped (IFCT 2017 ranges).
+* **Enriches**: food group, region, diet type, Jain-friendly, gluten, meal slots, household serving
+  (1 roti = 40 g, 1 katori = 150 g), FSA high fat/sugar/salt flags, GI band and tags.
+
+The research behind it is in `docs/research.md`.
+
+## Architecture
 
 ```text
-Browser (Setup · Log Food · Dashboard · History · AI Coach)
-   │  /api/*
-FastAPI ── profile / foods / logs routers ── SQLite (profiles, food logs)
-   │
+Browser SPA (login · onboarding · Today · Meal plans · Tracker · AI coach · Settings)
+   │  /api/*  (Bearer token)
+FastAPI ── account / tracking / coach routers ── SQLAlchemy ── Postgres (Render) or SQLite
+   │            users, profiles, food_logs, weights, workouts, water, plans, chat_messages
+   ├─ planner.py: rule-based Indian meal planner (calorie fit, protein boosters, fat control,
+   │              diet, condition, cuisine, likes and avoids, history favourites)
    └─ /api/coach/chat ─► LangGraph StateGraph
-          START → retrieve ──► agent (Gemini + bound tools) ◄──► tools ──► END
-                     │                                             │
-                     ▼                                             ▼
-          ChromaDB "knowledge" (nutrition,          get_my_profile, get_today_summary, get_history,
-          condition & fitness guidance,             search_foods (hybrid RAG + nutrient filters),
-          Gemini embeddings)                        search_nutrition_guidelines (RAG), log_food,
-                                                    remove_logged_entry
-          ChromaDB "foods" (1,862 dishes & packaged products with nutrient tags)
+          START → retrieve ──► agent (Gemini + tools) ◄──► tools ──► END
+          ChromaDB "knowledge" (ICMR, WHO, conditions, fitness; Gemini embeddings)
+          ChromaDB "foods" (1,821 foods)
+          tools: get_my_profile, get_today_summary, get_history, get_fitness_progress, search_foods,
+                 search_nutrition_guidelines, log_food, remove_logged_food, log_weight, log_workout,
+                 log_water, create_meal_plan, save_last_plan
 ```
 
-* **retrieve node**: always searches the knowledge base with the question plus the user's goal and health
-  condition, and puts the passages into the system prompt, so answers are grounded.
-* **agent node**: Gemini (`gemini-3.5-flash-lite`, falling back to `gemini-3.1-flash-lite` and
-  `gemini-3.5-flash`) decides which tools to call; the loop ends when it answers without a tool call.
-* **tools**: act on real data, so "I had 2 rotis and dal for lunch" is searched, matched and logged.
-* **RAG**: food documents carry derived tags (high protein, iron rich, high sodium, diabetes friendly,
-  vegetarian, ...). Food search combines exact name matches, vector similarity and hard nutrient filters.
-  The knowledge base (`fitdhaba/backend/app/knowledge/*.md`) is embedded with `gemini-embedding-001`;
-  without a key both collections use a local hashed embedding.
-* The UI shows every tool call and retrieved source under "How I answered".
-* **Meal planner** (`app/planner.py`, `POST /api/plan`, the "Meal Plan" tab and the agent's `create_meal_plan`
-  tool): builds 1-7 day Indian plans from the profile's calorie and macro targets, goal and health condition
-  plus diet (vegetarian / eggetarian / non-vegetarian), meals per day, liked and avoided foods. Each meal is
-  a real combination (roti + dal + sabzi + raita, poha + chaas, ...) scaled to its calorie budget; the
-  condition filters foods (sodium budget, sugar, gluten, beans) and protein-dense foods are added when the
-  day falls short of the protein target. Gemini writes coach notes grounded in the knowledge base. Each meal
-  can be logged in one click.
+Key files: `app/agent.py` (graph and tools), `app/planner.py`, `app/store.py` (data access), `app/rag.py`,
+`app/foods.py`, `app/nutrition.py`, `app/auth.py`, `app/db.py`, `frontend/static/app.js`.
 
-Key files: `app/agent.py` (graph + tools), `app/rag.py` (ChromaDB collections), `app/llm.py` (Gemini with
-fallbacks), `app/routers/coach.py` (API), `app/nlp.py` (Gemini quick-log parser).
 
 ### Deploy on Render (free)
 

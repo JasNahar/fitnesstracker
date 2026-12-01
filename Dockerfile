@@ -6,7 +6,10 @@ RUN useradd -m -u 1000 user
 WORKDIR /app
 COPY fitdhaba/backend/requirements.txt ./requirements.txt
 RUN pip install -r requirements.txt
-COPY Indian_Food_Nutrition_Processed.csv packaged_foods_india.csv ./data/
+COPY data ./data
+COPY pipeline ./pipeline
+# Rebuild the cleaned Indian food dataset from the raw CSVs at build time
+RUN python pipeline/build_dataset.py > /dev/null
 COPY fitdhaba/backend ./fitdhaba/backend
 COPY fitdhaba/frontend ./fitdhaba/frontend
 RUN mkdir -p /app/var && chown -R user /app/var

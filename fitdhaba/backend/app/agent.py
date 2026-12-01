@@ -1,4 +1,4 @@
-"""FitDhaba AI coach: a LangGraph agent with RAG.
+"""FitDhaba AI coach: a LangGraph agent with RAG over the Indian food dataset and curated guidance.
 
 Graph (one run per user message)::
 
@@ -7,13 +7,10 @@ Graph (one run per user message)::
                            v
                           END
 
-* ``retrieve`` always runs first: it pulls the user's profile and searches the ``knowledge`` collection
-  (ChromaDB) with the question plus the user's goal and health condition, so every answer is grounded
-  in the curated guidance.
-* ``agent`` is Gemini with tools bound. It decides which tools to call (look up foods via RAG, read
-  today's intake, log a meal, ...), and the loop continues until it answers without a tool call.
-* ``tools`` executes the calls. Tools act on the user's real data (SQLite), so the coach can log
-  meals for you, not only talk about them.
+* ``retrieve``: loads the user's profile and searches the ``knowledge`` collection (ChromaDB) with the
+  question plus their goal and conditions, so every answer is grounded in the curated literature.
+* ``agent``: Gemini with tools bound decides what to call next; the loop ends when it answers.
+* ``tools``: act on the signed-in user's real data (food log, weight, workouts, plans).
 
 Without GOOGLE_API_KEY a deterministic fallback answers from the same retrieval and tracking data.
 """
@@ -29,258 +26,274 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode
 
+from . import store
 from .clock import today
-from .database import get_db
-from .foods_data import FOODS_BY_ID
+from .foods import FOODS, FOODS_BY_ID, diet_ok, name_search, public
 from .llm import LLMS, invoke_with_fallback, text_of
-from .planner import generate_plan, plan_text
-from .rag import get_rag, name_matches
-from .routers.logs import history as history_view
-from .routers.logs import log_food as log_food_view
-from .routers.logs import today_summary
-from .schemas import LogIn
+from .planner import generate_plan, plan_notes, plan_text
+from .rag import get_rag
 
 log = logging.getLogger("fitdhaba.agent")
 
-MAX_STEPS = 30           # LangGraph recursion limit (each tool round trip is two steps)
-MAX_TOOL_ROUNDS = 8      # after this many tool rounds the agent must answer
-MEMORY_TURNS = 6         # previous chat messages sent back to the model
-CHAT_MEMORY: dict[str, list[tuple[str, str]]] = {}
+MAX_STEPS = 30
+MAX_TOOL_ROUNDS = 8
+MEMORY_TURNS = 8
 
 SYSTEM_PROMPT = """You are FitDhaba Coach, an AI nutrition and fitness coach for Indian diets.
 
-You can use tools to read the user's profile and today's food log, look up foods in an Indian food
-database (1,800+ home-cooked dishes and packaged products), search curated nutrition guidance, and log
-foods for the user.
+Tools let you read the user's profile, today's food log, history and fitness progress; search an Indian food
+database (1,800+ home-cooked dishes and packaged products, nutrients per 100 g, with household portions);
+search curated nutrition literature; log food, weight, water and workouts; and create or save meal plans.
 
 Rules:
-- Ground answers in tool results and the retrieved guidance below. Quote real numbers (kcal, grams, mg)
-  from the database rather than guessing. Never invent foods or food ids.
-- Before recommending foods, check what the user has already eaten today and what is remaining.
-- When the user asks for a meal plan or diet plan (for a day or a week), ALWAYS call create_meal_plan with
-  their preferences (diet type, days, meals per day, foods to avoid or include) instead of inventing one.
-  Present it day by day, meal by meal, with servings and kcal, then the daily totals against the targets and
-  2-3 tips for their goal and condition. Default to vegetarian unless they said otherwise or ate meat.
-- When the user says they ate something ("I had 2 rotis and dal for lunch"), find each food with
-  search_foods, pick the best match, and call log_food. Say exactly what you logged.
-- Respect the user's health condition (for example sodium for hypertension, sugar and carbs for diabetes,
-  gluten for celiac). Add a short note to consult a doctor for medical decisions, but do not refuse.
-- Prefer Indian foods and practical swaps. Keep answers concise: short paragraphs or bullet points,
-  using markdown. Mention food names exactly as in the database.
+- Ground answers in tool results and the retrieved guidance. Quote real numbers from the database; never
+  invent foods or ids. Values are per 100 g, so convert with the portion grams.
+- Before recommending foods, check today's log and remaining targets.
+- When the user says they ate something, search each food, pick the best match, and log it with sensible grams
+  (use the food's typical portion). Say exactly what you logged.
+- When they ask for a meal plan or diet suggestions, call create_meal_plan with their stated preferences (it
+  already knows their profile, diet and conditions), present it day by day, and offer to save it. Call
+  save_last_plan only when they ask to save it.
+- Respect their diet ({diet}), conditions ({conditions}) and allergies. Add a short note to consult a doctor for
+  medical decisions, but don't refuse.
+- Be concise: short paragraphs or bullets in markdown. Use Indian food names.
 
-Today's date: {today}
+Today: {today}
+User profile: {profile}
 
-User profile:
-{profile}
-
-Retrieved nutrition guidance (RAG):
+Retrieved guidance (RAG):
 {context}
 """
 
 
 class CoachState(TypedDict):
     messages: Annotated[list[BaseMessage], add_messages]
-    user_id: str
+    user_id: int
     profile: str
     context: str
     sources: list[dict]
     model: str
 
 
-# --- Tools ----------------------------------------------------------------------------------------
+# --- Hybrid food retrieval ------------------------------------------------------------------------
 
 
-def _profile(user_id: str) -> Optional[dict]:
-    row = get_db().execute("SELECT * FROM profile WHERE user_id=?", (user_id,)).fetchone()
-    return dict(row) if row else None
-
-
-def _profile_text(p: Optional[dict]) -> str:
-    if not p:
-        return "No profile set up yet. Ask the user to fill in the Setup tab for personalised targets."
-    return (
-        f"{p['age']} y/o {p['gender']}, {p['weight']} kg, {p['height']} cm, activity {p['activity']}, "
-        f"goal {p['goal'].replace('_', ' ')}, health condition {p['condition'].replace('_', ' ')}. "
-        f"Daily targets: {p['target_cal']} kcal, protein {p['target_protein']} g, carbs {p['target_carb']} g, "
-        f"fat {p['target_fat']} g, sodium under {p['target_sodium']} mg, calcium {p['target_calcium']} mg, "
-        f"iron {p['target_iron']} mg."
-    )
-
-
-def _compact_food(f: dict) -> dict:
-    keep = ("id", "name", "source", "brand", "calories", "protein", "carbs", "fat", "fiber", "sugar",
-            "sodium", "calcium", "iron")
-    out = {k: f[k] for k in keep if k in f and f[k] not in ("", None)}
-    out["unit"] = "per 100 g" if f["source"] == "Packaged" else "per serving"
-    return out
-
-
-def search_foods_impl(query: str = "", max_calories: float | None = None, min_protein: float | None = None,
-                      max_sodium: float | None = None, max_sugar: float | None = None,
-                      max_carbs: float | None = None, min_iron: float | None = None,
-                      min_calcium: float | None = None, min_fiber: float | None = None,
-                      source: str | None = None, vegetarian_only: bool = False,
+def search_foods_impl(query: str = "", diet: str | None = None, max_calories: float | None = None,
+                      min_protein: float | None = None, max_sodium: float | None = None,
+                      max_sugar: float | None = None, max_carbs: float | None = None, min_iron: float | None = None,
+                      min_fiber: float | None = None, source: str | None = None, gluten_free: bool = False,
                       sort_by: str | None = None, limit: int = 8) -> list[dict]:
-    """Hybrid retrieval: semantic search in ChromaDB, then hard nutrient filters, then optional sort."""
-    from .rag import NON_VEG
-
-    rag = get_rag()
+    """Exact name matches first, then ChromaDB semantic neighbours, then hard per-100 g filters and sorting."""
     if query.strip():
-        # Exact name matches first (fast path for "roti", "palak paneer"), then semantic neighbours.
-        lexical = name_matches(query)
-        hits = rag.foods.search(query, k=250)
+        lexical = name_search(query, 40)
         seen = {f["id"] for f in lexical}
+        hits = get_rag().foods.search(query, k=250)
         candidates = lexical + [FOODS_BY_ID[h["food_id"]] for h in hits if h["food_id"] not in seen]
     else:
-        candidates = list(FOODS_BY_ID.values())
+        candidates = list(FOODS)
 
-    def ok(f: dict) -> bool:
-        checks = [
+    def ok(f):
+        return all([
+            not diet or diet_ok(f, diet),
             max_calories is None or f["calories"] <= max_calories,
             min_protein is None or f["protein"] >= min_protein,
             max_sodium is None or f["sodium"] <= max_sodium,
             max_sugar is None or f["sugar"] <= max_sugar,
             max_carbs is None or f["carbs"] <= max_carbs,
             min_iron is None or f["iron"] >= min_iron,
-            min_calcium is None or f["calcium"] >= min_calcium,
             min_fiber is None or f["fiber"] >= min_fiber,
             not source or f["source"].lower().startswith(source.lower()[:4]),
-            not vegetarian_only or not NON_VEG.search(f["name"]),
-        ]
-        return all(checks)
+            not gluten_free or not f["contains_gluten"],
+        ])
 
     results = [f for f in candidates if ok(f)]
     if sort_by:
-        key = sort_by.lower().replace("_per_calorie", "")
-        if key.startswith("-"):
-            results.sort(key=lambda f: f.get(key[1:], 0))
-        elif key in ("calories", "sodium", "sugar", "carbs", "fat"):
-            results.sort(key=lambda f: f.get(key, 0))  # "sort by sodium" means lowest first
+        key = sort_by.lower()
+        if key in ("calories", "sodium", "sugar", "carbs", "fat"):
+            results.sort(key=lambda f: f.get(key, 0))
         elif key in ("protein", "iron", "calcium", "fiber"):
             results.sort(key=lambda f: f.get(key, 0) / max(f["calories"], 1), reverse=True)
-    return [_compact_food(f) for f in results[:max(1, min(limit, 20))]]
+    return [public(f) for f in results[:max(1, min(int(limit), 20))]]
 
 
-def build_tools(user_id: str) -> list:
+# --- Tools ----------------------------------------------------------------------------------------
+
+
+def build_tools(uid: int) -> tuple[list, dict]:
+    scratch: dict = {}
+    answers = store.get_profile(uid)["answers"]
+    user_diet = answers.get("diet", "non_vegetarian")
+
+    def safe(fn):
+        try:
+            return fn()
+        except HTTPException as exc:
+            return f"Error: {exc.detail}"
+
     @tool
     def get_my_profile() -> str:
-        """Get the user's profile (age, weight, goal, health condition) and daily nutrition targets."""
-        return _profile_text(_profile(user_id))
+        """The user's profile (body, goal, diet, cuisine, conditions, allergies) and daily targets."""
+        return store.profile_text(uid)
 
     @tool
     def get_today_summary() -> str:
-        """Get what the user has eaten today: totals, remaining calories, each logged entry (with entry ids),
-        rule-based tips and the targets."""
-        try:
-            data = today_summary(user_id)
-        except HTTPException as exc:
-            return f"Error: {exc.detail}"
-        data.pop("suggestions", None)
-        t = data.pop("targets")
-        data["targets"] = {k: t[k] for k in t if k.startswith("target_")}
-        data["entries"] = [{k: (round(v, 1) if isinstance(v, float) else v) for k, v in e.items()
-                            if k in ("id", "food_name", "qty", "meal", "calories", "protein", "carbs", "fat", "sodium")}
-                           for e in data["entries"]]
-        return json.dumps(data)
+        """Today's food log by meal (with entry ids), totals vs targets, calories burned, water and tips."""
+        def run():
+            d = store.day_summary(uid)
+            meals = {m: [{"id": e["id"], "food": e["food_name"], "grams": e["grams"], "kcal": round(e["calories"])}
+                         for e in es] for m, es in d["meals"].items()}
+            return json.dumps({"totals": d["totals"], "remaining_kcal": d["remaining"], "burned": d["burned"],
+                               "water_ml": d["water_ml"], "meals": meals, "tips": d["tips"],
+                               "targets": {k: d["targets"][k] for k in ("calories", "protein", "carbs", "fat",
+                                                                         "fiber", "sugar", "sodium", "water_ml")}})
+        return safe(run)
 
     @tool
     def get_history(days: int = 7) -> str:
-        """Get daily nutrient totals for the last N days (max 30) to spot trends."""
-        return json.dumps(history_view(user_id, max(1, min(days, 30))))
+        """Daily nutrient totals for the last N days (max 30)."""
+        return json.dumps(store.history(uid, max(1, min(int(days), 30))))
+
+    @tool
+    def get_fitness_progress() -> str:
+        """Weight trend, goal markers and milestones, workouts this week, streak and badges."""
+        def run():
+            p = store.progress(uid)
+            p.pop("calorie_history", None)
+            p.pop("activities", None)
+            p["weights"] = p["weights"][-10:]
+            return json.dumps(p, default=str)
+        return safe(run)
 
     @tool
     def search_foods(query: str = "", max_calories: Optional[float] = None, min_protein: Optional[float] = None,
                      max_sodium: Optional[float] = None, max_sugar: Optional[float] = None,
                      max_carbs: Optional[float] = None, min_iron: Optional[float] = None,
-                     min_calcium: Optional[float] = None, min_fiber: Optional[float] = None,
-                     source: Optional[str] = None, vegetarian_only: bool = False,
+                     min_fiber: Optional[float] = None, source: Optional[str] = None, gluten_free: bool = False,
                      sort_by: Optional[str] = None, limit: int = 8) -> str:
-        """Search the Indian food database (RAG over ChromaDB) and return matching foods with nutrients and ids.
-
-        query: dish name or description, e.g. "paneer", "high protein breakfast", "iron rich snack". Can be empty
-            when only filtering.
-        max_/min_ filters: hard limits on calories, protein (g), sodium (mg), sugar (g), carbs (g), iron (mg),
-            calcium (mg), fiber (g).
-        source: "home-cooked" or "packaged".
-        vegetarian_only: exclude dishes with meat, fish or egg in the name.
-        sort_by: "protein", "iron", "calcium" or "fiber" (richest per calorie first) or "calories", "sodium",
-            "sugar", "carbs" (lowest first).
-        """
-        found = search_foods_impl(query, max_calories, min_protein, max_sodium, max_sugar, max_carbs, min_iron,
-                                  min_calcium, min_fiber, source, vegetarian_only, sort_by, limit)
+        """Search the Indian food database (hybrid: name match + ChromaDB semantic search). Results respect the
+        user's diet. Nutrients are per 100 g; serving_g / serving_label give the typical portion.
+        query: dish name or description ("paneer", "high protein breakfast", "south indian dinner"); may be
+        empty when only filtering. Filters are per 100 g. source: "home-cooked" or "packaged".
+        sort_by: protein / iron / calcium / fiber (richest per kcal first) or calories / sodium / sugar / carbs
+        (lowest first)."""
+        found = search_foods_impl(query, user_diet, max_calories, min_protein, max_sodium, max_sugar, max_carbs,
+                                  min_iron, min_fiber, source, gluten_free, sort_by, limit)
         return json.dumps(found) if found else "No foods matched. Try a simpler query or looser filters."
 
     @tool
     def search_nutrition_guidelines(query: str) -> str:
-        """Search curated nutrition, health-condition and fitness guidance (RAG) for facts to cite."""
-        hits = get_rag().knowledge.search(query, k=4)
-        return "\n\n".join(f"[{h['source']}] {h['text']}" for h in hits)
+        """Search the curated nutrition / health-condition / fitness literature (RAG)."""
+        return "\n\n".join(f"[{h['source']}] {h['text']}" for h in get_rag().knowledge.search(query, k=4))
 
     @tool
-    def log_food(food_id: int, quantity: float = 1.0, meal: str = "snack") -> str:
-        """Log a food the user ate. food_id must come from search_foods. quantity = number of servings
-        (or units of 100 g for packaged foods). meal is one of breakfast, lunch, dinner, snack."""
-        meal = meal.lower() if meal.lower() in ("breakfast", "lunch", "dinner", "snack") else "snack"
+    def log_food(food_id: int, grams: Optional[float] = None, servings: Optional[float] = None,
+                 meal: str = "snack") -> str:
+        """Log a food the user ate. food_id from search_foods. Give grams, or servings of the food's typical
+        portion (serving_g). meal: breakfast, lunch, snack or dinner."""
         food = FOODS_BY_ID.get(int(food_id))
         if not food:
-            return f"Error: no food with id {food_id}. Use search_foods first."
-        try:
-            data = log_food_view(LogIn(user_id=user_id, food_id=int(food_id), qty=float(quantity), meal=meal))
-        except HTTPException as exc:
-            return f"Error: {exc.detail}"
-        return (f"Logged {quantity} x {food['name']} for {meal} "
-                f"({round(food['calories'] * float(quantity))} kcal). Today's total is now "
-                f"{data['consumed']['calories']} kcal, {data['remaining_calories']} kcal remaining.")
+            return f"Error: no food with id {food_id}."
+        g = grams if grams else (servings or 1) * food["serving_g"]
+        return safe(lambda: (lambda e: f"Logged {e['grams']:g} g {e['food_name']} for {e['meal']} "
+                                       f"({round(e['calories'])} kcal, {e['protein']} g protein).")(
+            store.add_log(uid, food["id"], g, meal.lower())))
 
     @tool
-    def remove_logged_entry(entry_id: int) -> str:
-        """Remove a food log entry by its entry id (from get_today_summary)."""
-        with get_db() as con:
-            n = con.execute("DELETE FROM logs WHERE id=? AND user_id=?", (int(entry_id), user_id)).rowcount
-        return "Removed." if n else "No such entry."
+    def remove_logged_food(entry_id: int) -> str:
+        """Remove a food log entry by its id (from get_today_summary)."""
+        return "Removed." if store.delete_log(uid, int(entry_id)) else "No such entry."
 
     @tool
-    def create_meal_plan(days: int = 1, meals_per_day: int = 4, diet: str = "vegetarian", avoid: str = "",
-                         likes: str = "") -> str:
-        """Generate a personalised Indian meal plan from the user's profile (calorie and macro targets, goal,
-        health condition) and preferences. days: 1-7. meals_per_day: 3, 4 or 5. diet: vegetarian,
-        eggetarian or non_vegetarian. avoid / likes: comma-separated foods or ingredients."""
-        profile = _profile(user_id)
-        if not profile:
-            return "Error: no profile yet. Ask the user to fill in the Setup tab first."
-        plan = generate_plan(profile, days, meals_per_day, diet.lower().replace("-", "_").replace(" ", "_"),
-                             avoid, likes)
-        return plan_text(plan)
+    def log_weight(weight_kg: float) -> str:
+        """Record today's body weight in kg."""
+        return safe(lambda: f"Saved {store.add_weight(uid, weight_kg)['weight_kg']} kg for today.")
 
-    return [get_my_profile, get_today_summary, get_history, search_foods, search_nutrition_guidelines, log_food,
-            remove_logged_entry, create_meal_plan]
+    @tool
+    def log_workout(activity: str, minutes: float) -> str:
+        """Log exercise. activity: walking, brisk_walking, jogging, running, cycling, swimming, yoga,
+        strength_training, hiit, skipping, dancing, badminton, cricket, football, household_chores, stairs."""
+        w = store.add_workout(uid, activity, minutes)
+        return f"Logged {w['minutes']:g} min {w['activity'].replace('_', ' ')}: about {w['calories']} kcal burned."
+
+    @tool
+    def log_water(ml: float) -> str:
+        """Add water drunk today in ml (one glass is about 250 ml)."""
+        return f"Water today: {round(store.add_water(uid, ml))} ml."
+
+    @tool
+    def create_meal_plan(days: int = 1, meals_per_day: Optional[int] = None, cuisine: Optional[str] = None,
+                         likes: str = "", avoid: str = "", focus: str = "", use_history: bool = False) -> str:
+        """Generate a personalised Indian meal plan from the user's profile, targets, diet and conditions.
+        days 1-7. cuisine: e.g. "South Indian" or "North Indian, West Indian". likes / avoid: comma-separated
+        foods. focus: comma-separated among high_protein, low_carb, high_fibre. use_history: base it on the
+        foods they log most and the nutrients they usually miss."""
+        def run():
+            answers, targets = store.require_targets(uid)
+            prefs = store.plan_prefs(answers)
+            if cuisine:
+                prefs["cuisine"] = [c.strip().title() for c in cuisine.split(",") if c.strip()]
+            prefs["likes"] = ", ".join(filter(None, [prefs["likes"], likes]))
+            prefs["avoid"] = ", ".join(filter(None, [prefs["avoid"], avoid]))
+            prefs["focus"] = [f.strip() for f in focus.split(",") if f.strip()]
+            if use_history:
+                hp = store_history_prefs(uid, targets)
+                prefs["favourite_ids"], prefs["focus"] = hp["favourite_ids"], prefs["focus"] + hp["focus"]
+            plan = generate_plan(targets, prefs, days, meals_per_day or answers.get("meals_per_day", 4))
+            scratch["plan"] = plan
+            return plan_text(plan)
+        return safe(run)
+
+    @tool
+    def save_last_plan(title: str) -> str:
+        """Save the most recent plan from create_meal_plan to the user's Meal Plans page."""
+        plan = scratch.get("plan")
+        if not plan:
+            return "Error: create a plan first."
+        pid = store.save_plan(uid, title or "Coach plan", "custom", plan, "", "Created in chat")
+        scratch["saved_plan_id"] = pid
+        return f"Saved as plan #{pid} on the Meal Plans page."
+
+    tools = [get_my_profile, get_today_summary, get_history, get_fitness_progress, search_foods,
+             search_nutrition_guidelines, log_food, remove_logged_food, log_weight, log_workout, log_water,
+             create_meal_plan, save_last_plan]
+    return tools, scratch
+
+
+def store_history_prefs(uid: int, targets: dict) -> dict:
+    from datetime import timedelta
+
+    from .planner import history_preferences
+
+    start = (today() - timedelta(days=28)).isoformat()
+    return history_preferences(store.logs_between(uid, start, today().isoformat()), targets)
 
 
 # --- Graph ----------------------------------------------------------------------------------------
 
 
 def _retrieve(state: CoachState) -> dict:
-    profile = _profile(state["user_id"])
+    uid = state["user_id"]
+    answers = store.get_profile(uid)["answers"]
     question = text_of(state["messages"][-1])
-    query = question
-    if profile:
-        query += f" {profile['goal'].replace('_', ' ')}"
-        if profile["condition"] != "none":
-            query += f" {profile['condition'].replace('_', ' ')}"
+    query = " ".join([question, answers.get("goal", "").replace("_", " "),
+                      " ".join(c.replace("_", " ") for c in answers.get("conditions", []))])
     hits = get_rag().knowledge.search(query, k=4)
-    context = "\n\n".join(f"[{h['source']}] {h['text']}" for h in hits)
-    sources = [{"source": h["source"], "score": h["score"], "text": h["text"][:300]} for h in hits]
-    return {"profile": _profile_text(profile), "context": context, "sources": sources}
+    return {"profile": store.profile_text(uid),
+            "context": "\n\n".join(f"[{h['source']}] {h['text']}" for h in hits),
+            "sources": [{"source": h["source"], "score": h["score"], "text": h["text"][:300]} for h in hits]}
 
 
-def build_graph(user_id: str):
-    tools = build_tools(user_id)
+def build_graph(uid: int):
+    tools, scratch = build_tools(uid)
+    answers = store.get_profile(uid)["answers"]
 
     def agent(state: CoachState) -> dict:
-        system = SystemMessage(SYSTEM_PROMPT.format(today=today().strftime("%A %d %B %Y"),
-                                                    profile=state["profile"], context=state["context"]))
+        system = SystemMessage(SYSTEM_PROMPT.format(
+            today=today().strftime("%A %d %B %Y"), profile=state["profile"], context=state["context"],
+            diet=answers.get("diet", "not set").replace("_", " "),
+            conditions=", ".join(answers.get("conditions", [])) or "none"))
         rounds = sum(1 for m in state["messages"] if isinstance(m, AIMessage) and m.tool_calls)
-        if rounds >= MAX_TOOL_ROUNDS:  # enough research: force a final answer without tools
+        if rounds >= MAX_TOOL_ROUNDS:
             model, response = invoke_with_fallback(lambda llm: llm, [system, *state["messages"], HumanMessage(
                 "Answer the user now using the tool results above. Do not call more tools.")])
             response = AIMessage(text_of(response))
@@ -292,82 +305,140 @@ def build_graph(user_id: str):
         last = state["messages"][-1]
         return "tools" if isinstance(last, AIMessage) and last.tool_calls else END
 
-    graph = StateGraph(CoachState)
-    graph.add_node("retrieve", _retrieve)
-    graph.add_node("agent", agent)
-    graph.add_node("tools", ToolNode(tools))
-    graph.add_edge(START, "retrieve")
-    graph.add_edge("retrieve", "agent")
-    graph.add_conditional_edges("agent", route, {"tools": "tools", END: END})
-    graph.add_edge("tools", "agent")
-    return graph.compile()
+    g = StateGraph(CoachState)
+    g.add_node("retrieve", _retrieve)
+    g.add_node("agent", agent)
+    g.add_node("tools", ToolNode(tools))
+    g.add_edge(START, "retrieve")
+    g.add_edge("retrieve", "agent")
+    g.add_conditional_edges("agent", route, {"tools": "tools", END: END})
+    g.add_edge("tools", "agent")
+    return g.compile(), scratch
 
 
 def _steps(messages: list[BaseMessage]) -> list[dict]:
-    """Agent trace for the UI: each tool call with its arguments and a preview of the result."""
     results = {m.tool_call_id: text_of(m) for m in messages if isinstance(m, ToolMessage)}
-    steps = []
-    for m in messages:
-        if isinstance(m, AIMessage):
-            for call in m.tool_calls:
-                steps.append({"tool": call["name"], "args": call["args"],
-                              "result": results.get(call["id"], "")[:400]})
-    return steps
+    return [{"tool": c["name"], "args": c["args"], "result": results.get(c["id"], "")[:400]}
+            for m in messages if isinstance(m, AIMessage) for c in m.tool_calls]
 
 
-def _history_messages(user_id: str) -> list[BaseMessage]:
-    turns = CHAT_MEMORY.get(user_id, [])[-MEMORY_TURNS:]
-    return [HumanMessage(t) if role == "user" else AIMessage(t) for role, t in turns]
-
-
-def _remember(user_id: str, question: str, reply: str):
-    turns = CHAT_MEMORY.setdefault(user_id, [])
-    turns += [("user", question), ("assistant", reply)]
-    del turns[:-MEMORY_TURNS * 2]
-    if len(CHAT_MEMORY) > 500:
-        CHAT_MEMORY.pop(next(iter(CHAT_MEMORY)))
-
-
-def fallback_answer(user_id: str, question: str) -> dict:
-    """No LLM configured (or all models failed): answer from retrieval + tracking data only."""
-    state = _retrieve({"messages": [HumanMessage(question)], "user_id": user_id})
-    foods = search_foods_impl(question, limit=5)
-    parts = ["**AI model unavailable, so here is what I found in the knowledge base and food database.**"]
+def fallback_answer(uid: int, question: str) -> dict:
+    state = _retrieve({"messages": [HumanMessage(question)], "user_id": uid})
+    diet = store.get_profile(uid)["answers"].get("diet")
+    foods = search_foods_impl(question, diet, limit=5)
+    parts = ["**The AI model is unavailable right now, so here is what I found in the knowledge base and food "
+             "database.**"]
     for hit in get_rag().knowledge.search(question, k=2):
         parts.append(f"**From {hit['source']}:** {hit['text']}")
     if foods:
         parts.append("**Matching foods:**\n" + "\n".join(
-            f"- {f['name']}: {round(f['calories'])} kcal, protein {f['protein']} g ({f['unit']})" for f in foods))
-    try:
-        data = today_summary(user_id)
-        parts.append(f"**Today:** {data['consumed']['calories']} kcal eaten, {data['remaining_calories']} kcal remaining.")
-    except HTTPException:
-        pass
-    steps = [{"tool": "search_nutrition_guidelines", "args": {"query": question}, "result": ""},
-             {"tool": "search_foods", "args": {"query": question}, "result": json.dumps(foods)[:400]}]
-    return {"answer": "\n\n".join(parts), "steps": steps, "sources": state["sources"], "model": "fallback (no LLM)"}
+            f"- {f['name']}: {round(f['calories'] * f['serving_g'] / 100)} kcal per {f['serving_label']} "
+            f"({f['serving_g']:g} g), protein {round(f['protein'] * f['serving_g'] / 100, 1)} g" for f in foods))
+    return {"answer": "\n\n".join(parts), "steps": [], "sources": state["sources"], "model": "fallback (no LLM)"}
 
 
-def ask_coach(user_id: str, question: str) -> dict:
+def ask_coach(uid: int, question: str) -> dict:
     started = time.time()
+    history = store.chat_history(uid, MEMORY_TURNS * 2)
+    store.add_chat(uid, "user", question)
+    saved_plan, plan = None, None
     if not LLMS:
-        result = fallback_answer(user_id, question)
+        result = fallback_answer(uid, question)
     else:
         try:
-            graph = build_graph(user_id)
-            state = graph.invoke(
-                {"messages": [*_history_messages(user_id), HumanMessage(question)], "user_id": user_id},
-                config={"recursion_limit": MAX_STEPS},
-            )
-            final = state["messages"][-1]
-            answer = text_of(final).strip() or "I couldn't produce an answer. Please try rephrasing."
-            new = state["messages"][len(_history_messages(user_id)):]
-            result = {"answer": answer, "steps": _steps(new), "sources": state["sources"],
+            graph, scratch = build_graph(uid)
+            prior = [HumanMessage(m["content"]) if m["role"] == "user" else AIMessage(m["content"]) for m in history]
+            state = graph.invoke({"messages": [*prior, HumanMessage(question)], "user_id": uid},
+                                 config={"recursion_limit": MAX_STEPS})
+            answer = text_of(state["messages"][-1]).strip() or "I couldn't produce an answer. Please rephrase."
+            result = {"answer": answer, "steps": _steps(state["messages"][len(prior):]), "sources": state["sources"],
                       "model": f"Gemini ({state.get('model', '?')})"}
+            plan, saved_plan = scratch.get("plan"), scratch.get("saved_plan_id")
         except Exception as exc:
             log.exception("Agent failed, using fallback")
-            result = fallback_answer(user_id, question)
+            result = fallback_answer(uid, question)
             result["error"] = str(exc)[:300]
-    _remember(user_id, question, result["answer"])
+    result["plan"] = plan
+    result["saved_plan_id"] = saved_plan
     result["seconds"] = round(time.time() - started, 1)
+    store.add_chat(uid, "assistant", result["answer"],
+                   {"steps": result["steps"], "sources": result["sources"], "model": result["model"],
+                    "seconds": result["seconds"]})
     return result
+
+
+def _local_plan_request(text: str, days: int) -> dict:
+    """Keyword fallback for custom plan requests when no LLM is available."""
+    import re
+    t = text.lower()
+    out = {"days": days, "cuisine": [], "likes": [], "avoid": [], "focus": [], "diet": ""}
+    m = re.search(r"(\d)\s*-?\s*day", t)
+    if m:
+        out["days"] = max(1, min(7, int(m.group(1))))
+    m = re.search(r"(\d)\s*meals?", t)
+    if m:
+        out["meals_per_day"] = max(3, min(5, int(m.group(1))))
+    for region in ("south", "north", "west", "east"):
+        if re.search(rf"\b{region}(ern)?\b", t):
+            out["cuisine"].append(f"{region.title()} Indian")
+    for pat, key in (("protein", "high_protein"), ("low.?carb|keto", "low_carb"), ("fib(re|er)", "high_fibre")):
+        if re.search(pat, t):
+            out["focus"].append(key)
+    for pat, diet in (("vegan", "vegan"), ("jain", "jain"), ("non.?veg|chicken|fish|mutton", "non_vegetarian"),
+                      ("egg", "eggetarian"), ("\\bveg(etarian)?\\b", "vegetarian")):
+        if re.search(pat, t):
+            out["diet"] = diet
+            break
+    for m in re.finditer(r"\b(?:no|without|avoid|skip|hate)\s+([a-z ]+?)(?=,|\.|\band\b|\bbut\b|$)", t):
+        out["avoid"].append(m.group(1).strip())
+    for m in re.finditer(r"\b(?:with|include|love|like|more)\s+([a-z ]+?)(?=,|\.|\band\b|\bbut\b|$)", t):
+        word = m.group(1).strip()
+        if word and not re.search(r"protein|carb|fib", word):
+            out["likes"].append(word)
+    return out
+
+
+def suggest_plan(uid: int, request: str, days: int = 3) -> dict:
+    """Custom plan from a free-text request: Gemini extracts preferences, the planner builds the plan, and
+    Gemini writes notes. Works without a key using the profile only."""
+    from pydantic import BaseModel, Field
+    default_days = days
+
+    class PlanRequest(BaseModel):
+        days: int = Field(default=default_days, description="number of days, 1-7")
+        meals_per_day: int = Field(default=4, description="3, 4 or 5")
+        cuisine: list[str] = Field(default_factory=list,
+                                   description="regions among South Indian, North Indian, West Indian, East Indian")
+        likes: list[str] = Field(default_factory=list, description="dishes or ingredients to include")
+        avoid: list[str] = Field(default_factory=list, description="dishes or ingredients to exclude")
+        focus: list[str] = Field(default_factory=list, description="among high_protein, low_carb, high_fibre")
+        diet: str = Field(default="", description="vegan, vegetarian, eggetarian, non_vegetarian or jain if stated")
+        title: str = Field(default="", description="short title for the plan, max 6 words")
+
+    answers, targets = store.require_targets(uid)
+    prefs = store.plan_prefs(answers)
+    parsed = None
+    if LLMS and request.strip():
+        try:
+            _, parsed = invoke_with_fallback(lambda llm: llm.with_structured_output(PlanRequest),
+                                             f"Extract meal plan preferences from this request: {request}")
+        except Exception:
+            parsed = None
+    if parsed is None and request.strip():
+        parsed = PlanRequest(**_local_plan_request(request, days))
+    n_days, meals = days, answers.get("meals_per_day", 4)
+    title = "Custom plan"
+    if parsed:
+        n_days, meals = parsed.days or days, parsed.meals_per_day or meals
+        if parsed.cuisine:
+            prefs["cuisine"] = parsed.cuisine
+        prefs["likes"] = ", ".join(filter(None, [prefs["likes"], *parsed.likes]))
+        prefs["avoid"] = ", ".join(filter(None, [prefs["avoid"], *parsed.avoid]))
+        prefs["focus"] = parsed.focus
+        if parsed.diet in ("vegan", "vegetarian", "eggetarian", "non_vegetarian", "jain"):
+            prefs["diet"] = parsed.diet
+        title = parsed.title or title
+    plan = generate_plan(targets, prefs, n_days, meals)
+    notes, by = plan_notes(plan, store.profile_text(uid), request)
+    return {"plan": plan, "notes": notes, "notes_by": by, "title": title,
+            "parsed": parsed.model_dump() if parsed else None}

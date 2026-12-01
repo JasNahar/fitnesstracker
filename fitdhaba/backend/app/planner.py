@@ -1,399 +1,390 @@
 """Personalised Indian meal planner.
 
-Builds 1-7 day plans from the food database, tailored to the user's profile:
+Builds 1-7 day plans from the processed food dataset and the user's targets:
 
-* calories per meal come from the daily target (goal-adjusted TDEE) split across the chosen meals,
-* every meal is a real Indian combination (e.g. roti + dal + sabzi + raita for lunch, poha + chaas for
-  breakfast), with servings scaled so the meal hits its calorie budget,
-* the health condition filters and re-ranks foods (sodium caps for hypertension / heart / kidney, sugar
-  and refined-carb limits for diabetes and PCOS, no wheat for celiac, no beans for IBS, iron for anemia),
-* the goal re-ranks foods (protein per calorie for muscle gain and weight loss, fibre for weight loss),
-* preferences: vegetarian / eggetarian / non-vegetarian, foods to avoid, foods the user likes.
-
-The plan is deterministic for a given seed, so "regenerate" gives a new variety while the same request
-gives the same plan. The AI coach (Gemini) adds a short explanation on top (see ``plan_notes``).
+* each meal is a real Indian combination: breakfast dish (+ curd/fruit/drink), lunch and dinner as
+  staple + protein dish + sabzi (+ raita/salad), snacks;
+* portions are household measures (1 roti = 40 g, 1 katori = 150 g ...) scaled so each meal hits its share
+  of the daily calorie target;
+* diet (vegan / vegetarian / eggetarian / non-vegetarian / Jain), health conditions (gluten for celiac,
+  sodium for hypertension / heart / kidney, sugar and glycaemic band for diabetes / PCOS, beans for IBS),
+  regional cuisine, liked and avoided foods all filter or re-rank the choices;
+* a protein top-up step adds paneer / curd / sprouts / eggs / fish when the day falls short;
+* "history" mode builds preferences from what the user actually logs (favourite foods, and nutrients they
+  keep missing or overshooting).
 """
 import random
 import re
 
-from .foods_data import FOODS, FOODS_BY_ID
-from .rag import NON_VEG
+from .foods import FOODS, FOODS_BY_ID, NUTRIENTS, diet_ok, nutrients_for
 
-# --- Food pools by role --------------------------------------------------------------------------
+MEAL_SHARES = {"breakfast": 0.25, "lunch": 0.33, "snack": 0.10, "dinner": 0.27}
+MEAL_SETS = {3: ["breakfast", "lunch", "dinner"], 4: ["breakfast", "lunch", "snack", "dinner"],
+             5: ["breakfast", "snack", "lunch", "snack", "dinner"]}
+LAYOUT = {"breakfast": ["breakfast", "accompaniment"], "lunch": ["staple", "main", "side", "accompaniment"],
+          "dinner": ["staple", "main", "side"], "snack": ["snack"]}
 
-DESSERT = re.compile(r"kheer|halwa|ladoo|laddu|burfi|barfi|cake|pastry|ice cream|souffle|pudding|mousse|custard|"
-                     r"tart|\bpie\b|cookie|biscuit|meringue|pavlova|jalebi|gulab|rasgulla|chikki|brittle|sauce|"
-                     r"chutney|pickle|achaar|stock\b|ghujia|shahi tukre|eclair|sweet|meetha|fudge|toffee|jam\b|"
-                     r"cream\b|whip|delight|frosty|kulfi|sherbet|squash|syrup|cooler|dressing|mayonnaise", re.I)
-FRIED = re.compile(r"pakora|pakoda|samosa|kachori|poori|puri\b|bhatura|vada|cutlet|fritter|kofta|chips|namak paras|"
-                   r"fried|crispy|tikki|mathri|bonda", re.I)
-WHEAT = re.compile(r"roti|chapati|phulka|paratha|parantha|poori|naan|kulcha|bread|sandwich|toast|upma|suji|sooji|"
-                   r"rava|semolina|daliya|dalia|porridge|vermicelli|semiya|seviyan|pasta|spaghetti|macaroni|noodle|"
-                   r"chowmein|pizza|biscuit|cake|samosa|kachori|wheat|maida|atta|burger|bhatura|pie\b|patties|"
-                   r"pancake|dhokli|puff", re.I)
-BEANS = re.compile(r"rajma|rajmah|chole|channa|chana|chaane|chane|lobia|kabuli|black gram|urad|soya|bean", re.I)
+NOT_A_DISH = re.compile(r"powder|masala\)|garam masala|consomme|stock\b|essence|paste\b|ghee\b|butter\b|oil\b|"
+                        r"dough|batter|seasoning|gravy\b|infant|shishu|premix|baghar|tadka|filling|icing", re.I)
+FRIED = re.compile(r"pakora|pakoda|samosa|kachori|poori|puri\b|bhatura|fried|crispy|namak paras|kofta|chips", re.I)
+BEANS = re.compile(r"rajma|rajmah|chole|channa|chana|chaane|chane|lobia|kabuli|urad|soya|bean|cabbage|"
+                   r"onion|garlic", re.I)
+STAPLE_WORDS = re.compile(r"\b(roti|chapati|phulka|paratha|parantha|pulao|rice|khichdi|khichri|makki|bajra|jowar|"
+                          r"ragi|missi|paushtik|millet|quinoa|bhakri|naan|kulcha|dosa|appam|thepla)", re.I)
+ACCOMPANIMENT = re.compile(r"\b(?:raita|curd|dahi|yogurt|salad|kachumber|buttermilk|chaas|chhaach|lassi|fruit|"
+                           r"tea\b|chai|coffee|milk\b|sprout|kehwa|smoothie|coconut water)", re.I)
+PROTEIN_RICH = re.compile(r"paneer|tofu|soya|nutrinugget|curd|dahi|yogurt|hung|sprout|moong|chana|channa|rajma|"
+                          r"\begg|omelette|omlet|anda|chicken|fish|machli|prawn|mutton|keema|dal|besan|cheela|"
+                          r"chilla|raita|lassi|buttermilk|milk|tikka|kebab", re.I)
+LOW_GI_STAPLE = re.compile(r"bajra|jowar|ragi|millet|methi|paushtik|soya roti|missi|oats|daliya|quinoa|brown", re.I)
 
-ROLES = {
-    "breakfast": re.compile(r"poha|aval|chiwda|upma|idli|dosa|uttapam|cheela|chilla|daliya|dalia|porridge|oats|"
-                            r"omelette|omlet|poached egg|boiled egg|scrambled|egg sandwich|paratha|parantha|"
-                            r"dhokla|sprouts upma|sprouted moong poha|besan|vegetable sandwich|paneer.*sandwich|"
-                            r"khichdi|pongal|thepla|appam|puttu|muesli|cornflakes", re.I),
-    "staple": re.compile(r"chapati|roti\b|phulka|methi parantha|mooli ka parantha|plain pulao|jeera|zeera|"
-                         r"plain rice|boiled rice|steamed rice|brown rice|khichdi|makki ki roti|bajra|jowar|ragi|"
-                         r"paushtik roti|soya roti|missi roti|curd rice|lemon rice|vegetable pulao|peas pulao|"
-                         r"matar pulao|sprouted moong pulao|millet|quinoa", re.I),
-    "protein": re.compile(r"\bdal\b|dal |\bdhal|sambar|rasam|kadhi|rajma|rajmah|chole|channa|chana|lobia|masoor|"
-                          r"moong|urad|arhar|toor|paneer|tofu|soya|nutrinugget|chicken|fish|machli|prawn|jhinga|"
-                          r"egg curry|anda|mutton|keema|kebab|tikka|dhansak", re.I),
-    "veg": re.compile(r"sabzi|subzi|aloo|matar|palak|saag|bhindi|okra|gobhi|cauliflower|cabbage|pattagobhi|"
-                      r"baingan|brinjal|bhartha|lauki|ghiya|tori|karela|capsicum|shimla|beans foogath|foogath|"
-                      r"thoran|poriyal|jalfrezi|mixed vegetable|vegetable curry|mushroom|methi|tinda|kaddu|"
-                      r"pumpkin|arbi|kathal|carrot|gajar|beetroot|stew|avial|baked vegetables", re.I),
-    "side": re.compile(r"raita|salad|curd\b|dahi\b|buttermilk|chaas|chhaach|sprouts|kachumber", re.I),
-    "snack": re.compile(r"sprout|chaat|chat\b|dhokla|makhana|roasted|fruit salad|buttermilk|chaas|lassi|soup|"
-                        r"raita|idli|corn|peanut chaat|bhel|murmure|puffed|khakhra|yogurt|curd|fruit|"
-                        r"tea\b|chai|coffee|jal jeera|nimbu|lemonade|coconut water|kehwa", re.I),
-    "drink": re.compile(r"\btea\b|chai|coffee|milk\b|buttermilk|chaas|lassi|kehwa|jal jeera|nimbu|smoothie", re.I),
+CONDITION_NOTES = {
+    "diabetes": "Low-glycaemic staples (millets, whole wheat), high-sugar foods removed, carbs paired with protein.",
+    "prediabetes": "Low-glycaemic staples and very little added sugar.",
+    "pcos": "Moderate carbs, higher protein, sweets and refined flour removed.",
+    "hypertension": "Every dish fits a 1,500 mg sodium day; pickles, papad and salty snacks removed.",
+    "heart_disease": "Low sodium and low saturated fat dishes.",
+    "high_cholesterol": "Lower-fat dishes with pulses, oats and vegetables.",
+    "kidney_disease": "Moderate protein and low sodium. Check potassium and phosphorus limits with your doctor.",
+    "celiac": "No wheat, barley or rye: rice, millets, besan and dals instead of roti and bread.",
+    "ibs": "Beans, onion- and garlic-heavy and cabbage dishes reduced.",
+    "anemia": "Iron-rich foods (greens, dals, sprouts, poha) ranked higher; add lemon or amla for absorption.",
+    "thyroid": "Balanced plate with adequate protein; iodised salt in normal amounts.",
+    "fatty_liver": "Low sugar and lower fat dishes.",
+    "pregnancy": "Extra calories and protein, iron and calcium rich foods. Follow your obstetrician's advice.",
 }
 
-# Match whole words only ("classic" must not match "lassi").
-ROLES = {role: re.compile(rf"\b(?:{pat.pattern})", re.I) for role, pat in ROLES.items()}
-# Breads, rice and breakfast dishes are never the "protein" or "veg" part of a thali.
-STARCHY = re.compile(r"\b(?:roti|chapati|paratha|parantha|poori|naan|pulao|rice|biryani|khichdi|khichri|dosa|"
-                     r"idli|uttapam|chilla|cheela|upma|poha|bread|sandwich|pancake|porridge|daliya|pizza|pasta)", re.I)
-NOT_A_DISH = re.compile(r"powder|masala\)|garam masala|chaat masala|consomme|stock\b|essence|paste\b|"
-                        r"ghee|butter\b|oil\b|dough|batter|seasoning|gravy\b|infant|shishu|baby food|premix", re.I)
-SOUP = re.compile(r"\bsoup\b|consomme|broth|shorba", re.I)
 
-MEAL_LAYOUT = {  # meal -> list of roles (one item each); share of daily calories
-    "breakfast": (["breakfast", "side", "drink"], 0.25),
-    "lunch": (["staple", "protein", "veg", "side"], 0.35),
-    "snack": (["snack"], 0.10),
-    "dinner": (["staple", "protein", "veg"], 0.30),
-}
-MEAL_SETS = {
-    3: ["breakfast", "lunch", "dinner"],
-    4: ["breakfast", "lunch", "snack", "dinner"],
-    5: ["breakfast", "snack", "lunch", "snack", "dinner"],
-}
-
-NON_VEG_NO_EGG = re.compile(r"chicken|mutton|lamb|meat|keema|kheema|fish|prawn|shrimp|crab|liver|pork|bacon|ham|"
-                            r"beef|tuna|salmon|sardine|mackerel|murgh|gosht|machli|jhinga|boti|kebab", re.I)
+def _prefs_lists(text) -> list[str]:
+    if isinstance(text, list):
+        return [str(t).strip().lower() for t in text if str(t).strip()]
+    return [t.strip().lower() for t in re.split(r"[,;\n]", text or "") if t.strip()]
 
 
-def _diet_ok(name: str, diet: str) -> bool:
-    if diet == "non_vegetarian":
-        return True
-    if diet == "eggetarian":
-        return not NON_VEG_NO_EGG.search(name)
-    return not NON_VEG.search(name)
+class Context:
+    def __init__(self, targets: dict, prefs: dict):
+        self.targets = targets
+        self.diet = prefs.get("diet") or "vegetarian"
+        self.conditions = set(prefs.get("conditions") or [])
+        self.goal = prefs.get("goal") or "maintain"
+        self.regions = [r.lower() for r in prefs.get("cuisine") or []]
+        self.likes = _prefs_lists(prefs.get("likes"))
+        self.avoid = _prefs_lists(prefs.get("avoid")) + _prefs_lists(prefs.get("allergies"))
+        self.focus = set(prefs.get("focus") or [])          # high_protein, low_carb, high_fibre
+        self.sodium_per_kcal = targets["sodium"] / max(targets["calories"], 1)
+        self.favourites = {int(i) for i in prefs.get("favourite_ids") or []}
 
 
-def _condition_ok(f: dict, condition: str) -> bool:
+def _allowed(f: dict, ctx: Context) -> bool:
     name = f["name"]
-    if condition == "celiac" and WHEAT.search(name):
+    if not diet_ok(f, ctx.diet) or NOT_A_DISH.search(name):
         return False
-    if condition == "ibs" and BEANS.search(name):
+    if f["food_group"] in ("Sauces & Condiments", "Biscuits & Bakery"):
         return False
-    if condition in ("hypertension", "heart_disease", "kidney_disease") and f["sodium"] > 450:
+    if any(a in name.lower() or a in (f.get("ingredients") or "").lower() for a in ctx.avoid):
         return False
-    if condition in ("diabetes", "pcos") and f["sugar"] > 8:
+    c = ctx.conditions
+    if "celiac" in c and f["contains_gluten"]:
         return False
-    if condition == "kidney_disease" and f["protein"] > 15:
+    if "ibs" in c and BEANS.search(name):
         return False
-    if condition == "heart_disease" and f["fat"] * 9 > f["calories"] * 0.55:
+    if c & {"diabetes", "prediabetes", "pcos", "fatty_liver"} and (f["high_sugar"] or f["sugar"] > 8):
+        return False
+    if c & {"hypertension", "heart_disease", "kidney_disease"}:
+        if f["high_salt"] or (f["sodium"] / max(f["calories"], 1)) > ctx.sodium_per_kcal:
+            return False
+    elif f["sodium"] / max(f["calories"], 1) > ctx.sodium_per_kcal * 1.5:
+        return False
+    if f["high_sugar"] or f["food_group"] == "Sweets & Desserts":
+        return False
+    if c & {"heart_disease", "high_cholesterol"} and f["high_fat"]:
+        return False
+    if "kidney_disease" in c and f["protein"] > 15:
         return False
     return True
 
 
-def _score(f: dict, goal: str, condition: str, likes: list[str]) -> float:
+def _score(f: dict, ctx: Context) -> float:
     cal = max(f["calories"], 1)
-    protein_density = f["protein"] * 4 / cal          # share of calories from protein
-    fiber_density = f["fiber"] / cal * 100
-    score = protein_density * 3 + fiber_density * 0.3
-    if goal in ("weight_loss",):
-        score += fiber_density * 0.4 - (f["fat"] * 9 / cal) * 1.0
-    if goal in ("muscle_gain", "athletic_performance"):
-        score += protein_density * 3
-    if condition in ("diabetes", "pcos"):
-        score += -(f["carbs"] * 4 / cal) * 1.2 - f["sugar"] * 0.05 + fiber_density * 0.3
-        if re.search(r"plain rice|pulao|biryani|white", f["name"], re.I):
-            score -= 1.0
-        if re.search(r"bajra|jowar|ragi|millet|methi|paushtik|soya roti|missi|oats|daliya|sprout", f["name"], re.I):
-            score += 0.8
-    if condition in ("hypertension", "heart_disease", "kidney_disease"):
-        score -= f["sodium"] / 500
-    if condition == "anemia":
-        score += f["iron"] / cal * 100 * 0.6
-        if re.search(r"palak|spinach|saag|methi|rajma|chana|channa|sprout|poha|beetroot|til|sesame", f["name"], re.I):
-            score += 0.6
-    if condition == "thyroid":
-        score += min(f["protein"], 15) * 0.02
-    lname = f["name"].lower()
-    if any(like in lname for like in likes):
-        score += 2.5
-    return score
+    protein_density = f["protein"] * 4 / cal
+    fibre_density = f["fiber"] / cal * 100
+    fat_share = f["fat"] * 9 / cal
+    s = protein_density * 3 + fibre_density * 0.3 - (0.6 if f["high_fat"] else 0) - max(0.0, fat_share - 0.35) * 4
+    if ctx.goal == "weight_loss":
+        s += fibre_density * 0.4 + protein_density * 1.5 - (f["fat"] * 9 / cal)
+    if ctx.goal in ("muscle_gain", "athletic_performance") or "high_protein" in ctx.focus:
+        s += protein_density * 4
+    if "low_carb" in ctx.focus:
+        s -= f["carbs"] * 4 / cal * 1.5
+    if "high_fibre" in ctx.focus:
+        s += fibre_density
+    c = ctx.conditions
+    if c & {"diabetes", "prediabetes", "pcos"}:
+        s += {"low": 1.0, "medium": 0.0, "high": -1.5}.get(f["gi_band"], 0)
+        if LOW_GI_STAPLE.search(f["name"]):
+            s += 0.8
+    if c & {"hypertension", "heart_disease", "kidney_disease"}:
+        s -= f["sodium"] / 400
+    if "anemia" in c or "pregnancy" in c:
+        s += f["iron"] / cal * 60
+    if ctx.regions and f["region"].lower() in ctx.regions:
+        s += 1.2
+    name = f["name"].lower()
+    if any(like in name for like in ctx.likes):
+        s += 2.5
+    if f["id"] in ctx.favourites:
+        s += 2.0
+    if f["source"] == "Packaged":
+        s -= 1.0  # prefer home cooking
+    return s
 
 
-def _pool(role: str, diet: str, condition: str, avoid: list[str], sodium_per_kcal: float) -> list[dict]:
-    pattern = ROLES[role]
+def _pool(role: str, ctx: Context) -> list[dict]:
     out = []
     for f in FOODS:
-        name = f["name"]
-        if f["source"] != "Home-cooked" or not pattern.search(name):
+        if not _allowed(f, ctx):
             continue
-        if DESSERT.search(name) or NOT_A_DISH.search(name) or (role != "snack" and FRIED.search(name)):
-            continue
-        if SOUP.search(name) and role not in ("snack",):
-            continue
-        if role in ("protein", "veg", "side") and STARCHY.search(name):
-            continue
-        if f["sodium"] > 1500:  # dataset outliers (spice mixes, pickles)
-            continue
-        # Keep the day under the sodium cap: each food's sodium per kcal must fit the daily budget
-        # (strictly for sodium-sensitive conditions, with headroom otherwise).
-        strict = condition in ("hypertension", "heart_disease", "kidney_disease")
-        if f["sodium"] / max(f["calories"], 1) > sodium_per_kcal * (0.9 if strict else 1.4):
-            continue
-        if role == "drink" and (f["calories"] > 200 or ROLES["protein"].search(name) or ROLES["veg"].search(name)):
-            continue
-        if role != "drink" and f["calories"] < 25:  # stocks, plain tea: not a dish
-            continue
-        if f["calories"] > 450:  # deep-fried / very dense outliers in the dataset
-            continue
-        if role == "staple" and f["calories"] < 80:
-            continue
-        if not _diet_ok(name, diet) or not _condition_ok(f, condition):
-            continue
-        if any(a and a in name.lower() for a in avoid):
-            continue
-        out.append(f)
+        slots, name = f["meal_slots"], f["name"]
+        if role == "breakfast":
+            ok = "breakfast" in slots and f["food_group"] != "Beverages" and f["source"] == "Home-cooked"
+        elif role == "staple":
+            ok = "staple" in slots and bool(STAPLE_WORDS.search(name)) and f["calories"] >= 80
+        elif role == "main":
+            ok = "main" in slots and not STAPLE_WORDS.search(name) and not re.search(r"soup|salad|sandwich", name, re.I)
+        elif role == "side":
+            ok = "side" in slots and not STAPLE_WORDS.search(name) and not ACCOMPANIMENT.search(name)
+        elif role == "accompaniment":
+            ok = (bool(ACCOMPANIMENT.search(name)) and f["calories"] <= 200 and not f["high_sugar"]
+                  and "main" not in slots and "staple" not in slots)
+        elif role == "snack":
+            ok = ("snack" in slots or "sprout" in name.lower()) and f["calories"] <= 450
+        elif role == "booster":
+            ok = bool(PROTEIN_RICH.search(name) and f["protein"] * 4 / max(f["calories"], 1) >= 0.2
+                      and f["protein"] >= 5 and "dessert" not in slots
+                      and not re.search(r"soup|sandwich", name, re.I))
+        else:
+            ok = False
+        if ok and FRIED.search(name):
+            ok = False
+        if ok and role != "snack" and f["source"] == "Packaged":
+            ok = False
+        if ok:
+            out.append(f)
     return out
 
 
-BOOST_WORDS = re.compile(r"paneer|tofu|soya|nutrinugget|curd|dahi|yogurt|hung|sprout|moong|chana|channa|rajma|"
-                         r"egg|omelette|omlet|anda|chicken|fish|machli|prawn|mutton|keema|dal|besan|cheela|chilla|"
-                         r"raita|lassi|buttermilk|milk|tikka|kebab", re.I)
-
-
-def _protein_boosters(diet: str, condition: str, avoid: list[str], sodium_per_kcal: float) -> list[dict]:
-    if condition == "kidney_disease":  # protein is restricted, never boost
-        return []
-    out = []
-    for f in FOODS:
-        name, cal = f["name"], max(f["calories"], 1)
-        if f["source"] != "Home-cooked" or not BOOST_WORDS.search(name):
-            continue
-        if DESSERT.search(name) or NOT_A_DISH.search(name) or FRIED.search(name) or SOUP.search(name):
-            continue
-        if f["protein"] * 4 / cal < 0.22 or f["protein"] < 5 or not 40 <= cal <= 400:
-            continue
-        if f["sodium"] / cal > sodium_per_kcal * (0.9 if condition in ("hypertension", "heart_disease") else 1.8):
-            continue
-        if not _diet_ok(name, diet) or not _condition_ok(f, condition) or any(a in name.lower() for a in avoid):
-            continue
-        out.append(f)
-    return out
-
-
-def _pick(pool: list[dict], rng: random.Random, used: set[int], goal: str, condition: str, likes: list[str]):
-    """Weighted random choice among the best-scoring foods not used yet in this plan."""
+def _pick(pool, ctx, rng, used):
     fresh = [f for f in pool if f["id"] not in used] or pool
     if not fresh:
         return None
-    ranked = sorted(fresh, key=lambda f: _score(f, goal, condition, likes), reverse=True)[:12]
-    weights = [12 - i for i in range(len(ranked))]
-    return rng.choices(ranked, weights=weights, k=1)[0]
+    ranked = sorted(fresh, key=lambda f: _score(f, ctx), reverse=True)[:12]
+    return rng.choices(ranked, weights=[12 - i for i in range(len(ranked))], k=1)[0]
 
 
-def _round_qty(q: float) -> float:
-    return max(0.5, min(3.0, round(q * 2) / 2))
+def _portion(f: dict, servings: float, role: str = "") -> float:
+    cap = 4.0 if STAPLE_WORDS.search(f["name"]) else (2.0 if role in ("main", "side", "snack") else 3.0)
+    return max(0.5, min(cap, round(servings * 2) / 2))
 
 
-NUTRIENTS = ("calories", "protein", "carbs", "fat", "fiber", "sugar", "sodium", "calcium", "iron")
-
-
-def _meal(meal: str, budget: float, pools: dict, rng, used, goal, condition, likes) -> dict:
-    roles, _ = MEAL_LAYOUT[meal]
-    items = []
-    for role in roles:
-        food = _pick(pools[role], rng, used, goal, condition, likes)
-        if food:
-            used.add(food["id"])
-            items.append({"role": role, "food": food})
-    # If the meal can't reach its budget even at 3 servings each, add one more item to fill the gap.
-    reachable = sum(i["food"]["calories"] * (1 if i["role"] in ("drink", "side") else 3) for i in items)
-    if reachable < budget * 0.85:
-        extra_role = "side" if meal in ("lunch", "dinner") else ("snack" if meal == "snack" else "breakfast")
-        food = _pick([f for f in pools[extra_role] if f["calories"] >= 60], rng, used, goal, condition, likes)
-        if food:
-            used.add(food["id"])
-            items.append({"role": extra_role if extra_role != "side" else "extra", "food": food})
-    # Protein dishes get a bigger share of the plate than staples.
-    weight = {"staple": 0.7, "protein": 1.5, "breakfast": 1.0, "veg": 1.0, "extra": 1.0, "snack": 1.0}
-    base = sum(i["food"]["calories"] * weight.get(i["role"], 1.0) for i in items
-               if i["role"] not in ("drink", "side")) or 1
-    fixed = sum(i["food"]["calories"] for i in items if i["role"] in ("drink", "side"))
-    factor = max(budget - fixed, budget * 0.5) / base
-    out_items = []
-    for it in items:
-        qty = 1.0 if it["role"] in ("drink", "side") else _round_qty(factor * weight.get(it["role"], 1.0))
-        out_items.append(_item(it["food"], it["role"], qty))
-    m = {"meal": meal, "target_calories": round(budget), "items": out_items}
-    _retotal(m)
-    return m
-
-
-def _item(f: dict, role: str, qty: float) -> dict:
-    return {"food_id": f["id"], "name": f["name"], "role": role, "qty": qty,
-            "calories": round(f["calories"] * qty), "protein": round(f["protein"] * qty, 1),
-            "carbs": round(f["carbs"] * qty, 1), "fat": round(f["fat"] * qty, 1),
-            "sodium": round(f["sodium"] * qty), "iron": round(f["iron"] * qty, 1)}
+def _item(f: dict, role: str, servings: float) -> dict:
+    grams = round(f["serving_g"] * servings)
+    return {"food_id": f["id"], "name": f["name"], "role": role, "servings": servings,
+            "measure": f["serving_label"], "grams": grams, **nutrients_for(f, grams)}
 
 
 def _retotal(meal: dict):
-    totals = {n: 0.0 for n in NUTRIENTS}
-    for it in meal["items"]:
-        f = FOODS_BY_ID[it["food_id"]]
-        for n in NUTRIENTS:
-            totals[n] += f[n] * it["qty"]
-    meal["totals"] = {k: round(v, 1) for k, v in totals.items()}
+    meal["totals"] = {k: round(sum(i[k] for i in meal["items"]), 1) for k in NUTRIENTS}
 
 
-def _day_totals(meals: list[dict]) -> dict:
-    return {n: round(sum(m["totals"][n] for m in meals), 1) for n in NUTRIENTS}
+def _meal(name: str, budget: float, pools, ctx, rng, used) -> dict:
+    chosen = []
+    for role in LAYOUT[name]:
+        f = _pick(pools[role], ctx, rng, used)
+        if f:
+            used.add(f["id"])
+            chosen.append((role, f))
+    weights = {"staple": 0.8, "main": 1.3, "side": 0.9, "breakfast": 1.0, "snack": 1.0}
+    fixed = sum(f["calories"] * f["serving_g"] / 100 for r, f in chosen if r == "accompaniment")
+    base = sum(f["calories"] * f["serving_g"] / 100 * weights.get(r, 1) for r, f in chosen if r != "accompaniment")
+    factor = max(budget - fixed, budget * 0.5) / max(base, 1)
+    items = [_item(f, r, 1.0 if r == "accompaniment" else _portion(f, factor * weights.get(r, 1), r))
+             for r, f in chosen]
+    meal = {"meal": name, "target_calories": round(budget), "items": items}
+    _retotal(meal)
+    return meal
 
 
-def _boost_protein(meals, target_cal, target_protein, boosters, rng, used, goal, condition, likes):
-    """Indian home cooking is often protein-light: if the day is well short of the protein target, add
-    protein-dense foods (paneer, curd, sprouts, eggs, soya, fish...) and trim staples to keep calories."""
+def _day_totals(meals):
+    return {k: round(sum(m["totals"][k] for m in meals), 1) for k in NUTRIENTS}
+
+
+def _balance_day(meals, ctx, pools, rng, used):
+    """Top up protein, then rescale staples/sides so the day lands near the calorie target."""
+    t = ctx.targets
     order = [m for m in meals if m["meal"] == "snack"] + [m for m in meals if m["meal"] == "breakfast"] + \
             [m for m in meals if m["meal"] in ("dinner", "lunch")]
     for meal in order[:3]:
-        day = _day_totals(meals)
-        gap = target_protein * 0.9 - day["protein"]
-        if gap < 8 or not boosters:
+        gap = t["protein"] * 0.9 - _day_totals(meals)["protein"]
+        if gap < 8 or not pools["booster"]:
             break
-        fresh = [f for f in boosters if f["id"] not in used] or boosters
-        ranked = sorted(fresh, key=lambda f: f["protein"] / max(f["calories"], 1) * 10 + _score(f, goal, condition, likes),
-                        reverse=True)[:10]
-        food = rng.choices(ranked, weights=[10 - i for i in range(len(ranked))], k=1)[0]
-        used.add(food["id"])
-        qty = min(gap / max(food["protein"], 1), 250 / max(food["calories"], 1), 2.0)
-        qty = max(0.5, round(qty * 2) / 2)
-        meal["items"].append(_item(food, "protein boost", qty))
+        f = _pick(pools["booster"], ctx, rng, used)
+        used.add(f["id"])
+        per_serving = f["protein"] * f["serving_g"] / 100
+        servings = min(gap / max(per_serving, 1), 250 / max(f["calories"] * f["serving_g"] / 100, 1), 2.0)
+        meal["items"].append(_item(f, "protein boost", max(0.5, round(servings * 2) / 2)))
         _retotal(meal)
-    # Scale the other dishes down so the day stays near the calorie target.
-    scalable_roles = ("staple", "breakfast", "veg", "extra", "snack")
-    for _ in range(4):
-        day_kcal = _day_totals(meals)["calories"]
-        scalable = sum(it["calories"] for m in meals for it in m["items"] if it["role"] in scalable_roles)
-        if day_kcal <= target_cal * 1.05 or not scalable:
+    _fit_calories(meals, t)
+    # Fat: swap the fattiest dish for a leaner one from the same role, then re-fit calories.
+    for _ in range(6):
+        if _day_totals(meals)["fat"] <= t["fat"] * 1.15:
             break
-        factor = max(0.3, 1 - (day_kcal - target_cal) / scalable)
+        candidates = [(m, i, it) for m in meals for i, it in enumerate(m["items"])
+                      if it["role"] in pools and it["fat"] > 3]
+        if not candidates:
+            break
+        m, i, it = max(candidates, key=lambda c: c[2]["fat"])
+        today_ids = {x["food_id"] for mm in meals for x in mm["items"]}
+        lean = [f for f in pools[it["role"]] if f["fat"] * 9 / max(f["calories"], 1) < 0.3 and f["id"] not in today_ids]
+        if not lean:
+            break
+        f = _pick(lean, ctx, rng, used)
+        used.add(f["id"])
+        servings = _portion(f, it["calories"] / max(f["calories"] * f["serving_g"] / 100, 1), it["role"])
+        m["items"][i] = _item(f, it["role"], servings)
+        _retotal(m)
+        _fit_calories(meals, t)
+
+
+def _fit_calories(meals, t):
+    scalable_roles = ("staple", "side", "breakfast", "snack", "main")
+    for _ in range(4):
+        day = _day_totals(meals)["calories"]
+        scalable = sum(i["calories"] for m in meals for i in m["items"] if i["role"] in scalable_roles)
+        if abs(day - t["calories"]) <= t["calories"] * 0.06 or not scalable:
+            break
+        factor = max(0.3, 1 + (t["calories"] - day) / scalable)
         for m in meals:
-            for it in m["items"]:
+            for i, it in enumerate(m["items"]):
                 if it["role"] in scalable_roles:
-                    it.update(_item(FOODS_BY_ID[it["food_id"]], it["role"], _round_qty(it["qty"] * factor)))
+                    f = FOODS_BY_ID[it["food_id"]]
+                    m["items"][i] = _item(f, it["role"], _portion(f, it["servings"] * factor, it["role"]))
             _retotal(m)
 
 
-def generate_plan(profile: dict, days: int = 1, meals_per_day: int = 4, diet: str = "vegetarian",
-                  avoid: str = "", likes: str = "", seed: int | None = None) -> dict:
-    days = max(1, min(int(days), 7))
-    meals_per_day = meals_per_day if meals_per_day in MEAL_SETS else 4
-    diet = diet if diet in ("vegetarian", "eggetarian", "non_vegetarian") else "vegetarian"
-    avoid_l = [a.strip().lower() for a in re.split(r"[,\n]", avoid or "") if a.strip()]
-    likes_l = [a.strip().lower() for a in re.split(r"[,\n]", likes or "") if a.strip()]
-    goal, condition = profile.get("goal", "general_health"), profile.get("condition", "none")
+def generate_plan(targets: dict, prefs: dict, days: int = 1, meals_per_day: int = 4,
+                  seed: int | None = None) -> dict:
+    days = max(1, min(int(days or 1), 7))
+    meals_per_day = int(meals_per_day) if int(meals_per_day or 4) in MEAL_SETS else 4
+    ctx = Context(targets, prefs)
     seed = seed if seed is not None else random.randrange(1, 10**6)
     rng = random.Random(seed)
-
-    sodium_per_kcal = profile["target_sodium"] / max(profile["target_cal"], 1)
-    pools = {role: _pool(role, diet, condition, avoid_l, sodium_per_kcal) for role in ROLES}
-    boosters = _protein_boosters(diet, condition, avoid_l, sodium_per_kcal)
-    meal_names = MEAL_SETS[meals_per_day]
-    shares = [MEAL_LAYOUT[m][1] for m in meal_names]
-    total_share = sum(shares)
-    target = profile["target_cal"]
-
-    plan_days, used = [], set()
+    pools = {r: _pool(r, ctx) for r in ("breakfast", "staple", "main", "side", "accompaniment", "snack", "booster")}
+    names = MEAL_SETS[meals_per_day]
+    shares = [MEAL_SHARES[n] for n in names]
+    out_days, used = [], set()
     for d in range(days):
-        if d and len(used) > 40:
-            used = set(list(used)[-25:])  # allow repeats across a long plan, but not back to back
-        meals = [_meal(m, target * s / total_share, pools, rng, used, goal, condition, likes_l)
-                 for m, s in zip(meal_names, shares)]
-        _boost_protein(meals, target, profile["target_protein"], boosters, rng, used, goal, condition, likes_l)
-        plan_days.append({"day": d + 1, "meals": meals, "totals": _day_totals(meals)})
-
+        if len(used) > 45:
+            used = set(list(used)[-25:])
+        meals = [_meal(n, targets["calories"] * s / sum(shares), pools, ctx, rng, used) for n, s in zip(names, shares)]
+        _balance_day(meals, ctx, pools, rng, used)
+        out_days.append({"day": d + 1, "meals": meals, "totals": _day_totals(meals)})
     return {
-        "seed": seed,
-        "preferences": {"days": days, "meals_per_day": meals_per_day, "diet": diet, "avoid": avoid_l,
-                        "likes": likes_l},
-        "targets": {k: profile[k] for k in ("target_cal", "target_protein", "target_carb", "target_fat",
-                                              "target_sodium", "target_calcium", "target_iron")},
-        "profile": {k: profile[k] for k in ("age", "gender", "weight", "height", "activity", "goal", "condition")},
-        "days": plan_days,
-        "pool_sizes": {role: len(p) for role, p in pools.items()},
+        "seed": seed, "days": out_days,
+        "targets": {k: targets[k] for k in ("calories", "protein", "carbs", "fat", "fiber", "sodium", "sugar")},
+        "preferences": {"diet": ctx.diet, "conditions": sorted(ctx.conditions), "goal": ctx.goal,
+                        "cuisine": ctx.regions, "likes": ctx.likes, "avoid": ctx.avoid, "focus": sorted(ctx.focus),
+                        "days": days, "meals_per_day": meals_per_day},
+        "condition_notes": [CONDITION_NOTES[c] for c in sorted(ctx.conditions) if c in CONDITION_NOTES],
+        "pool_sizes": {k: len(v) for k, v in pools.items()},
     }
 
 
-def plan_text(plan: dict) -> str:
-    """Compact text rendering, used as LLM context and as the agent tool result."""
+def history_preferences(logs: list[dict], targets: dict) -> dict:
+    """Turn the last weeks of logs into planner preferences: favourite foods and nutrient focus."""
+    from collections import Counter, defaultdict
+
+    counts = Counter(log["food_id"] for log in logs)
+    favourites = [fid for fid, n in counts.most_common(15) if n >= 2 and fid in FOODS_BY_ID
+                  and FOODS_BY_ID[fid]["food_group"] not in ("Sweets & Desserts", "Biscuits & Bakery")
+                  and not FOODS_BY_ID[fid]["high_salt"]]
+    per_day = defaultdict(lambda: {k: 0.0 for k in NUTRIENTS})
+    for log in logs:
+        for k in NUTRIENTS:
+            per_day[log["day"]][k] += log.get(k) or 0
+    insights, focus = [], []
+    if per_day:
+        n = len(per_day)
+        avg = {k: sum(d[k] for d in per_day.values()) / n for k in NUTRIENTS}
+        insights.append(f"Based on {n} logged day(s) and {len(logs)} entries.")
+        if avg["protein"] < targets["protein"] * 0.8:
+            focus.append("high_protein")
+            insights.append(f"You average {round(avg['protein'])} g protein vs a {targets['protein']} g target, "
+                            "so this plan leans on protein-rich dishes.")
+        if avg["fiber"] < targets["fiber"] * 0.7:
+            focus.append("high_fibre")
+            insights.append(f"Fibre averages {round(avg['fiber'])} g vs {targets['fiber']} g, so more dals, "
+                            "millets and vegetables.")
+        if avg["carbs"] > targets["carbs"] * 1.15:
+            focus.append("low_carb")
+            insights.append(f"Carbs average {round(avg['carbs'])} g vs {targets['carbs']} g, so staple portions "
+                            "are smaller.")
+        if avg["sodium"] > targets["sodium"]:
+            insights.append(f"Sodium averages {round(avg['sodium'])} mg vs a {targets['sodium']} mg limit, so salty "
+                            "items are left out.")
+    likes = [FOODS_BY_ID[i]["name"] for i in favourites[:4]]
+    if likes:
+        insights.append("Includes foods you eat often: " + ", ".join(likes) + ".")
+    return {"favourite_ids": favourites, "focus": focus, "insights": insights}
+
+
+def plan_text(plan: dict, max_days: int = 7) -> str:
     lines = []
-    for day in plan["days"]:
-        lines.append(f"Day {day['day']} (total {round(day['totals']['calories'])} kcal, protein "
-                     f"{day['totals']['protein']} g, sodium {round(day['totals']['sodium'])} mg):")
-        for meal in day["meals"]:
-            items = ", ".join(f"{i['qty']:g} x {i['name']} [id {i['food_id']}]" for i in meal["items"])
-            lines.append(f"  {meal['meal'].title()} (~{round(meal['totals']['calories'])} kcal): {items}")
+    for day in plan["days"][:max_days]:
+        t = day["totals"]
+        lines.append(f"Day {day['day']} ({round(t['calories'])} kcal, protein {round(t['protein'])} g, "
+                     f"carbs {round(t['carbs'])} g, sodium {round(t['sodium'])} mg):")
+        for m in day["meals"]:
+            items = ", ".join(f"{i['name']} {i['grams']} g ({i['servings']:g} x {i['measure']}) [id {i['food_id']}]"
+                              for i in m["items"])
+            lines.append(f"  {m['meal'].title()} ~{round(m['totals']['calories'])} kcal: {items}")
     t = plan["targets"]
-    lines.append(f"Daily targets: {t['target_cal']} kcal, protein {t['target_protein']} g, carbs "
-                 f"{t['target_carb']} g, fat {t['target_fat']} g, sodium under {t['target_sodium']} mg.")
+    lines.append(f"Daily targets: {t['calories']} kcal, protein {t['protein']} g, carbs {t['carbs']} g, "
+                 f"fat {t['fat']} g, sodium under {t['sodium']} mg.")
     return "\n".join(lines)
 
 
-def template_notes(plan: dict) -> str:
-    p, t = plan["profile"], plan["targets"]
-    d = plan["days"][0]["totals"]
-    notes = [f"Built for your goal ({p['goal'].replace('_', ' ')}) at about {t['target_cal']} kcal a day."]
-    if p["condition"] != "none":
-        notes.append(f"Foods were filtered and ranked for {p['condition'].replace('_', ' ')}.")
-    if d["protein"] < t["target_protein"] * 0.85:
-        notes.append(f"Protein comes to about {round(d['protein'])} g against a {t['target_protein']} g target: "
-                     "add curd, paneer, sprouts or eggs to close the gap.")
-    notes.append("Servings follow the food database (home-cooked dishes per serving). Adjust portions to hunger.")
-    return " ".join(notes)
-
-
 NOTES_PROMPT = """You are FitDhaba's nutrition coach. Write short notes for this Indian meal plan.
-Profile: {profile}
+User: {profile}
+{request}
 Retrieved guidance (RAG):
 {context}
 
 Plan:
 {plan}
 
-Write 4-6 markdown bullet points: why this plan fits the goal and health condition (cite numbers from the
-plan vs targets), one practical prep tip, and specific swaps if protein, sodium or calories are off target.
-Use Indian food names. No preamble, no medical claims beyond the guidance, end with nothing else."""
+Write 4-6 markdown bullet points: why this plan fits their goal, diet and health conditions (cite numbers
+from the plan vs targets), one practical prep tip, and specific swaps if protein, sodium or calories are off.
+Use Indian food names. No preamble."""
 
 
-def plan_notes(plan: dict) -> tuple[str, str]:
-    """AI-written notes for the plan (Gemini, grounded in the knowledge base). Falls back to a template."""
+def plan_notes(plan: dict, profile_text: str, request: str = "") -> tuple[str, str]:
     from .llm import LLMS, invoke_with_fallback, text_of
     from .rag import get_rag
 
+    p = plan["preferences"]
+    d, t = plan["days"][0]["totals"], plan["targets"]
+    fallback = [f"- Day 1 comes to {round(d['calories'])} kcal (target {t['calories']}) with "
+                f"{round(d['protein'])} g protein (target {t['protein']} g)."]
+    fallback += [f"- {n}" for n in plan["condition_notes"]]
+    fallback.append("- Portions use household measures: 1 roti = 40 g, 1 katori = 150 g, 1 glass = 200 ml.")
     if not LLMS:
-        return template_notes(plan), "template"
-    p = plan["profile"]
-    query = f"meal plan {p['goal'].replace('_', ' ')} {p['condition'].replace('_', ' ')}"
-    context = "\n".join(f"[{h['source']}] {h['text']}" for h in get_rag().knowledge.search(query, k=3))
-    profile = (f"{p['age']} y/o {p['gender']}, {p['weight']} kg, goal {p['goal'].replace('_', ' ')}, "
-               f"condition {p['condition'].replace('_', ' ')}, diet {plan['preferences']['diet'].replace('_', ' ')}")
+        return "\n".join(fallback), "template"
+    query = f"meal plan {p['goal'].replace('_', ' ')} {' '.join(p['conditions'])} {p['diet']}"
+    hits = get_rag().knowledge.search(query, k=3)
     try:
         model, msg = invoke_with_fallback(lambda llm: llm, NOTES_PROMPT.format(
-            profile=profile, context=context, plan=plan_text({**plan, "days": plan["days"][:2]})))
+            profile=profile_text, request=f"They asked for: {request}" if request else "",
+            context="\n".join(f"[{h['source']}] {h['text']}" for h in hits), plan=plan_text(plan, 2)))
         return text_of(msg).strip(), f"Gemini ({model})"
     except Exception:
-        return template_notes(plan), "template"
+        return "\n".join(fallback), "template"
