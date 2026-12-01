@@ -420,9 +420,15 @@ def _make_specialist(name: str, tools: list, answers: dict):
             diet=answers.get("diet", "not set").replace("_", " "),
             conditions=", ".join(answers.get("conditions", [])) or "none"))
         others = [m for m in _specialist_answers(state) if m.name != name]
-        handoff = ([HumanMessage("Other specialists already handled part of this request:\n" + "\n".join(
-            f"- {m.name}: {text_of(m)[:400]}" for m in others) + f"\nNow do your part as the {spec['label']}.")]
-                   if others else [])
+        route = state.get("route", [])
+        task = next((r.get("reason") for r in reversed(route) if r["agent"] == name), "")
+        handoff = []
+        if len(route) > 1 or others:
+            done = "\n".join(f"- {m.name}: {text_of(m)[:400]}" for m in others) or "- nothing yet"
+            handoff = [HumanMessage(
+                f"This request is split between specialists. Already done:\n{done}\n\nYour part as the "
+                f"{spec['label']}: {task or 'the part that matches your role'}. Do only your part, using your "
+                f"tools to act on it (log, search or plan as needed), and don't repeat the others' work.")]
         rounds = sum(1 for m in _turn(state) if isinstance(m, AIMessage) and m.tool_calls and m.name == name)
         history = [m for m in state["messages"] if not (isinstance(m, AIMessage) and m.name in AGENTS
                                                         and m.name != name and not m.tool_calls)]
