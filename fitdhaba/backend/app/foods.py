@@ -83,6 +83,17 @@ def _words(text: str) -> list[str]:
     return out
 
 
+# Everyday words whose plain dish has a different name in the dataset (IFCT-style names, Hindi aliases).
+EVERYDAY = {
+    "buttermilk": "Lassi (salted)", "chaas": "Lassi (salted)", "chhach": "Lassi (salted)", "chaach": "Lassi (salted)",
+    "tea": "Hot tea (Garam Chai)", "chai": "Hot tea (Garam Chai)", "rice": "Boiled rice (Uble chawal)",
+    "chawal": "Boiled rice (Uble chawal)", "egg": "Boiled egg (Ubla anda)", "anda": "Boiled egg (Ubla anda)",
+    "omelette": "Plain omelette/omlet", "paratha": "Plain parantha/paratha", "parantha": "Plain parantha/paratha",
+    "moong dal": "Whole moong (Moong ki dal)", "masoor dal": "Whole masoor (Masoor ki dal)",
+    "urad dal": "Whole urad (Urad ki dal)", "lassi": "Sweet Lassi (Meethi lassi)",
+}
+
+
 def name_search(query: str, limit: int = 25) -> list[dict]:
     """Foods whose name contains every word of the query (prefix match), home-cooked and short names first."""
     words = _words(query)
@@ -90,6 +101,9 @@ def name_search(query: str, limit: int = 25) -> list[dict]:
         return []
     hits = [f for f in FOODS if all(re.search(rf"\b{re.escape(w)}", f["name"], re.I) for w in words)]
     q = " ".join(words)
+    pinned = EVERYDAY.get(" ".join(query.lower().split())) or EVERYDAY.get(q)
+    if pinned:
+        hits = [f for f in FOODS if f["name"] == pinned] + [f for f in hits if f["name"] != pinned]
 
     def rank(f):
         name = f["name"].lower()
@@ -97,7 +111,7 @@ def name_search(query: str, limit: int = 25) -> list[dict]:
         core_words = re.findall(r"[a-z]+", core)
         alias = f["source"] == "Home-cooked" and q in [a.strip() for a in re.split(r"[/(),]", name)]
         whole = bool(re.search(rf"\b{re.escape(q)}\b", name))
-        return (name != q and not alias,                            # exact name or alias like "Chapati/Roti"
+        return (f["name"] != pinned, name != q and not alias,                            # exact name or alias like "Chapati/Roti"
                 not whole,                                          # "egg" before "eggless"
                 f["source"] != "Home-cooked",
                 not (core_words and core_words[-1] == words[-1]),   # the dish itself: "boiled rice", "egg curry"?
