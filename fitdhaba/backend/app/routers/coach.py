@@ -33,7 +33,7 @@ class CustomPlanIn(BaseModel):
 
 
 class SavePlanIn(BaseModel):
-    title: str = Field(max_length=160)
+    title: str = Field(min_length=1, max_length=160)
     kind: str = "custom"
     plan: dict
     notes: str = ""
@@ -89,6 +89,10 @@ async def plan_custom(body: CustomPlanIn, user=Depends(current_user)):
 
 @router.post("/plans")
 def save_plan(body: SavePlanIn, user=Depends(current_user)):
+    days = body.plan.get("days")
+    if not isinstance(days, list) or not days or not all(isinstance(d, dict) and isinstance(d.get("meals"), list)
+                                                          for d in days):
+        raise HTTPException(422, "That plan has no days to save.")
     return {"id": store.save_plan(user["id"], body.title, body.kind, body.plan, body.notes, body.request)}
 
 

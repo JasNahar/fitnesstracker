@@ -231,7 +231,8 @@ textarea.input { resize: vertical; min-height: 84px; }
 @media (max-width: 640px) {
   .topbar { padding: 8px 16px; flex-wrap: wrap; gap: 8px; }
   .brand-name { display: none; }
-  .tabs { order: 3; width: 100%; margin: 0; overflow-x: auto; flex: none; }
+  .tabs { order: 3; width: 100%; margin: 0; overflow-x: auto; flex: none; justify-content: space-between; gap: 0; }
+  .tabs a { padding: 7px 9px; font-size: .9rem; }
   .app { padding: 16px 16px 48px; }
   .fields { grid-template-columns: 1fr; }
   .msg { max-width: 92%; }

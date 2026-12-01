@@ -1,3 +1,4 @@
+import re
 """Food search and logging, water, weight, workouts and progress."""
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
@@ -27,19 +28,32 @@ class TextIn(BaseModel):
 class WeightIn(BaseModel):
     weight_kg: float
     day: str | None = None
-    waist_cm: float | None = None
-    note: str = ""
+    waist_cm: float | None = Field(None, ge=30, le=250)
+    note: str = Field("", max_length=300)
 
 
 class WorkoutIn(BaseModel):
-    activity: str
+    activity: str = Field(min_length=1, max_length=60)
     minutes: float = Field(gt=0, le=600)
     day: str | None = None
-    note: str = ""
+    note: str = Field("", max_length=300)
 
 
 class WaterIn(BaseModel):
     ml: float = Field(ge=-2000, le=3000)
+
+
+def _stems(text: str) -> set[str]:
+    return {w[:4] for w in re.findall(r"[a-z]{3,}", text.lower())}
+
+
+def _relevant(query: str, foods: list[dict]) -> list[dict]:
+    """Drop vector-search hits that share no word with the query (gibberish in, nothing out)."""
+    stems = _stems(query)
+    if not stems:
+        return foods
+    return [f for f in foods if stems & _stems(" ".join([f["name"], f.get("brand") or "", f.get("food_group") or "",
+                                                         f.get("region") or "", " ".join(f.get("tags") or [])]))]
 
 
 @router.get("/foods")
@@ -49,7 +63,7 @@ def search(q: str = "", limit: int = 20, user=Depends(current_user)):
     diet = store.get_profile(user["id"])["answers"].get("diet") if q else None
     if not q.strip():
         return [public(FOODS_BY_ID[f["food_id"]]) for f in store.frequent_foods(user["id"], limit)]
-    return search_foods_impl(q, diet if diet != "jain" else "vegetarian", limit=min(limit, 30))
+    return _relevant(q, search_foods_impl(q, diet if diet != "jain" else "vegetarian", limit=min(max(limit, 1), 30)))
 
 
 @router.get("/foods/frequent")
@@ -101,6 +115,7 @@ async def parse(body: TextIn, user=Depends(current_user)):
     out = []
     for it in items:
         matches = search_foods_impl(it["food_name"], diet if diet != "jain" else "vegetarian", limit=4)
+        matches = _relevant(it["food_name"], matches)
         out.append({"food_name": it["food_name"], "quantity": it.get("quantity", 1), "matches": matches})
     return {"used_ai": used_ai, "items": out}
 

@@ -93,9 +93,15 @@ def name_search(query: str, limit: int = 25) -> list[dict]:
 
     def rank(f):
         name = f["name"].lower()
-        parts = re.split(r"[^a-z]+", name)
-        return (name != q and q not in re.split(r"[/(),]", name),   # exact name or alias like "Chapati/Roti"
-                not name.startswith(q), parts[-1] != words[-1] and not name.startswith(q),
-                f["source"] != "Home-cooked", "soup" in name, len(name))
+        core = name.split("(")[0].strip()                          # "boiled rice" in "Boiled rice (Uble chawal)"
+        core_words = re.findall(r"[a-z]+", core)
+        alias = f["source"] == "Home-cooked" and q in [a.strip() for a in re.split(r"[/(),]", name)]
+        whole = bool(re.search(rf"\b{re.escape(q)}\b", name))
+        return (name != q and not alias,                            # exact name or alias like "Chapati/Roti"
+                not whole,                                          # "egg" before "eggless"
+                f["source"] != "Home-cooked",
+                not (core_words and core_words[-1] == words[-1]),   # the dish itself: "boiled rice", "egg curry"?
+                not re.match(r"(plain|boiled|steamed|cooked|fresh|homemade)\b", core),
+                not core.startswith(q), "soup" in name, len(name))
     hits.sort(key=rank)
     return hits[:limit]

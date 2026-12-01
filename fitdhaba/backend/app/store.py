@@ -1,5 +1,5 @@
 """Data access shared by the API routers and the agent's tools."""
-from datetime import timedelta
+from datetime import date, timedelta
 
 from fastapi import HTTPException
 from sqlalchemy import delete, desc, insert, select, update
@@ -19,6 +19,19 @@ ACTIVITIES = {
 }
 
 
+def valid_day(day: str | None) -> str:
+    """ISO date for a log entry: today by default, never in the future or more than a year back."""
+    if not day:
+        return today().isoformat()
+    try:
+        d = date.fromisoformat(str(day)[:10])
+    except ValueError:
+        raise HTTPException(422, "Use a date like 2026-12-01.") from None
+    if d > today() or d < today() - timedelta(days=366):
+        raise HTTPException(422, "The date must be today or within the last year.")
+    return d.isoformat()
+
+
 # --- Profile -------------------------------------------------------------------------------------
 
 
@@ -33,11 +46,23 @@ def get_profile(uid: int) -> dict:
 
 
 def save_answers(uid: int, answers: dict) -> dict:
-    for key in ("age", "height_cm", "weight_kg"):
+    limits = {"age": (13, 100, "Age must be between 13 and 100."),
+              "height_cm": (100, 250, "Height must be between 100 and 250 cm."),
+              "weight_kg": (20, 350, "Weight must be between 20 and 350 kg.")}
+    for key, (lo, hi, msg) in limits.items():
         try:
             answers[key] = float(answers[key])
         except (KeyError, TypeError, ValueError):
-            raise HTTPException(422, f"Please fill in {key.replace('_', ' ')}.") from None
+            raise HTTPException(422, f"Please fill in {key.replace('_', ' ').replace(' cm', '').replace(' kg', '')}.") from None
+        if not lo <= answers[key] <= hi:
+            raise HTTPException(422, msg)
+    if answers.get("target_weight_kg") not in (None, ""):
+        try:
+            answers["target_weight_kg"] = float(answers["target_weight_kg"])
+        except (TypeError, ValueError):
+            raise HTTPException(422, "Target weight must be a number.") from None
+        if not 20 <= answers["target_weight_kg"] <= 350:
+            raise HTTPException(422, "Target weight must be between 20 and 350 kg.")
     targets = compute_targets(answers)
     current = get_profile(uid)
     # The starting weight anchors the progress markers; it only changes when the goal does.
@@ -120,7 +145,7 @@ def add_log(uid: int, food_id: int, grams: float, meal: str, day: str | None = N
     meal = meal if meal in MEALS else "snack"
     n = nutrients_for(food, grams)
     with engine.begin() as con:
-        res = con.execute(insert(food_logs).values(user_id=uid, day=day or today().isoformat(), meal=meal,
+        res = con.execute(insert(food_logs).values(user_id=uid, day=valid_day(day), meal=meal,
                                                    food_id=food["id"], food_name=food["name"], grams=grams, **n))
     return {"id": res.inserted_primary_key[0], "food_name": food["name"], "grams": grams, "meal": meal, **n}
 
@@ -138,7 +163,7 @@ def logs_between(uid: int, start: str, end: str) -> list[dict]:
 
 
 def day_summary(uid: int, day: str | None = None) -> dict:
-    day = day or today().isoformat()
+    day = valid_day(day)
     _, targets = require_targets(uid)
     entries = logs_between(uid, day, day)
     totals = {k: round(sum(e[k] or 0 for e in entries), 1) for k in NUTRIENTS}
@@ -192,7 +217,7 @@ def get_water(uid: int, day: str) -> float:
 
 
 def add_water(uid: int, ml: float, day: str | None = None) -> float:
-    day = day or today().isoformat()
+    day = valid_day(day)
     total = max(0.0, get_water(uid, day) + float(ml))
     with engine.begin() as con:
         if con.execute(update(water).where(water.c.user_id == uid, water.c.day == day).values(ml=total)).rowcount == 0:
@@ -201,7 +226,7 @@ def add_water(uid: int, ml: float, day: str | None = None) -> float:
 
 
 def add_weight(uid: int, kg: float, day: str | None = None, waist_cm: float | None = None, note: str = "") -> dict:
-    day = day or today().isoformat()
+    day = valid_day(day)
     kg = float(kg)
     if not 20 <= kg <= 350:
         raise HTTPException(422, "Weight must be between 20 and 350 kg.")
@@ -236,7 +261,7 @@ def add_workout(uid: int, activity: str, minutes: float, day: str | None = None,
     minutes = max(1.0, min(float(minutes), 600))
     kcal = round(met * 3.5 * latest_weight(uid) / 200 * minutes)
     with engine.begin() as con:
-        res = con.execute(insert(workouts).values(user_id=uid, day=day or today().isoformat(), activity=activity,
+        res = con.execute(insert(workouts).values(user_id=uid, day=valid_day(day), activity=activity,
                                                   minutes=minutes, calories=kcal, note=note or None))
     return {"id": res.inserted_primary_key[0], "activity": activity, "minutes": minutes, "calories": kcal, "met": met}
 

@@ -262,7 +262,9 @@ const WIZ = [
       ${a.goal === "weight_loss" ? `<h3 style="margin-top:18px">How fast?</h3>
         <div class="choices">${PACE.map(([k, t, d]) => `<button class="choice ${a.pace === k ? "on" : ""}" data-act="pick" data-key="pace" data-val="${k}"><b>${t}</b><span>${d}</span></button>`).join("")}</div>` : ""}`,
     check: (a) => !a.goal ? "Pick a goal." :
-      (a.goal === "weight_loss" && a.target_weight_kg && Number(a.target_weight_kg) >= Number(a.weight_kg)) ? "For weight loss, the target should be below your current weight." : "",
+      (a.goal === "weight_loss" && a.target_weight_kg && Number(a.target_weight_kg) >= Number(a.weight_kg)) ? "For weight loss, the target should be below your current weight." :
+      (a.goal === "muscle_gain" && a.target_weight_kg && Number(a.target_weight_kg) <= Number(a.weight_kg)) ? "For muscle gain, the target should be above your current weight." :
+      (a.target_weight_kg && (a.target_weight_kg < 30 || a.target_weight_kg > 250)) ? "Enter a target weight between 30 and 250 kg." : "",
   },
   {
     title: "How active are you?", sub: "Your daily activity sets how many calories you burn.",
@@ -503,7 +505,9 @@ async function viewToday() {
   };
   S.handlers.addfood = (btn) => busy(btn, async () => {
     const f = foods[Number(btn.dataset.i)];
-    await api("/log", { method: "POST", body: { food_id: f.id, servings: Number($("#servings").value) || 1, meal: meal() } });
+    const servings = Number($("#servings").value);
+    if (!(servings > 0 && servings <= 20)) { toast("Enter a portion between 0.25 and 20."); return; }
+    await api("/log", { method: "POST", body: { food_id: f.id, servings, meal: meal() } });
     toast(`Added ${f.name} to ${meal()}`);
     route();
   });
@@ -532,7 +536,8 @@ async function viewToday() {
   });
   S.handlers.addparsed = (btn) => busy(btn, async () => {
     for (let i = 0; i < parsed.length; i++) {
-      await api("/log", { method: "POST", body: { food_id: Number($("#pm" + i).value), servings: Number($("#pq" + i).value) || 1, meal: meal() } });
+      const servings = Math.min(20, Math.max(0.25, Number($("#pq" + i).value) || 1));
+      await api("/log", { method: "POST", body: { food_id: Number($("#pm" + i).value), servings, meal: meal() } });
     }
     toast(`Added ${parsed.length} item${parsed.length > 1 ? "s" : ""} to ${meal()}`);
     route();

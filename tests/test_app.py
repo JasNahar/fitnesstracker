@@ -148,3 +148,16 @@ def test_frontend_served():
     assert "FitDhaba" in client.get("/").text
     assert client.get("/static/app.js").status_code == 200
     assert "FitDhaba" in client.get("/plans").text  # SPA fallback
+
+
+def test_input_validation():
+    h = signup("valid@example.test")
+    assert client.put("/api/profile", json={**ANSWERS, "age": 5}, headers=h).status_code == 422
+    assert client.put("/api/profile", json={**ANSWERS, "height_cm": 40}, headers=h).status_code == 422
+    client.put("/api/profile", json=ANSWERS, headers=h)
+    food = client.get("/api/foods?q=idli", headers=h).json()[0]
+    assert client.post("/api/log", json={"food_id": food["id"], "grams": 50, "day": "2099-01-01"}, headers=h).status_code == 422
+    assert client.post("/api/log", json={"food_id": food["id"], "grams": 50, "day": "nope"}, headers=h).status_code == 422
+    assert client.post("/api/weight", json={"weight_kg": 70, "day": "2099-01-01"}, headers=h).status_code == 422
+    assert client.get("/api/foods?q=zzzzqqq", headers=h).json() == []
+    assert client.post("/api/plans", json={"title": "x", "plan": {}}, headers=h).status_code == 422
